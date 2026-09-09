@@ -2,9 +2,9 @@
 
 How LightLX runs models that don't fit in RAM, why it's built the way it is, and
 what we measured along the way. Everything in the streaming sections is from runs
-on a **MacBook Pro M4 Pro, 24 GB** unified memory. The last section describes the
-**local coding agent** (LM Studio / Ollama): single-slot GPUs, kickoff
-approve/deny, and why the default prompt is not a sticky footer.
+on a **MacBook Pro M4 Pro, 24 GB** unified memory. Later sections cover
+**resident decode** (vendor sampling), **Hub acquire**, and the **local coding
+agent** (resident MLX first; Ollama / LM Studio behind `LIGHTLX_REMOTE=1`).
 
 ---
 
@@ -35,8 +35,9 @@ reads only the handful of experts the router picks. LightLX exploits that.
 
 LightLX picks a mode by size, then architecture:
 
-1. **Resident** — the model fits in RAM → load it fully onto the GPU and run at
-   native speed, exactly like LM Studio / Ollama. No streaming.
+1. **Resident** — the model fits in RAM → `mlx_lm.load` once, then
+   `mlx_lm.stream_generate` with the publisher's `generation_config`. No
+   layer-by-layer weight streaming.
 2. **Generic streaming** — too big for RAM, any mlx-lm-supported architecture:
    - **Dense** (Llama, Qwen, Mistral, Gemma, Phi): stream each decoder layer.
    - **MoE** (Mixtral, Qwen2/3-MoE, OLMoE, DeepSeek): stream only the routed
@@ -167,16 +168,61 @@ outside the box:
   drive. Full precision is the trade.
 - Generic MoE supports **uniform-MoE** models only (mixed dense/MoE raises).
 - GLM-5.2: context ≤ 2048 (the DSA sparse-attention indexer is bypassed — exact
-  below `index_topk = 2048`); greedy decoding.
+  below `index_topk = 2048`).
 - Requires the model as safetensors with a `config.json`, fitting on disk.
+- Streaming decode is greedy. Resident decode uses the model's sampler.
 
 ---
 
-## Local coding agent (Ollama / LM Studio / OpenAI-compat)
+## Resident decode and vendor sampling
 
-The agent is a REPL over the same `lightlx` entrypoint. It is **not** a second
-product: pick a running server at startup, set a workspace folder, and tools
-run against that tree.
+`ResidentModel` keeps the inner mlx-lm module, tokenizer, and a resolved
+generation config (`lightlx/sampler.py`). First hit per field wins:
+
+1. `generation_config.json`
+2. nested `generation_config` in `config.json` / `text_config`
+3. mlx model / tokenizer objects
+4. Hugging Face card YAML (`generation_parameters`)
+5. mlx-lm sampler defaults (unset fields stay unset — no LightLX house temp)
+
+`prefs["sampler"]` from `/menu` (`t`) is the only user override. The old
+`prefs["temperature"]` default is ignored on the resident path. Load prints
+the active sampler, e.g. `temp 0.6 · top_p 0.95 · from generation_config.json`.
+`typical_p` is recorded from vendor files; mlx-lm has no typical-p hook.
+
+Streaming still uses the layer spinner and greedy `mx.argmax`.
+
+---
+
+## Hub acquire and GGUF
+
+`lightlx/hub.py` downloads into `~/.lightlx/models/<org>--<name>`:
+
+- Size gate: weight bytes must be **< 0.65 × RAM**. If not, prefer an
+  `mlx-community` **4-bit then 8-bit** sibling; already-quantized and still too
+  big fails with a clear message.
+- Already-MLX / safetensors repos download as-is; others run `mlx_lm.convert`.
+- **GGUF-only** Hub ids: follow `cardData.base_model` and acquire that source.
+  No base model (or a local `.gguf` file) is refused — LightLX does not serve
+  llama.cpp.
+
+The default picker (`lightlx/agent/discover.py`) is: resume sessions, recent
+**MLX** folders, local MLX folder, Download Hugging Face. Ollama / LM Studio /
+custom OpenAI appear only with `LIGHTLX_REMOTE=1`.
+
+---
+
+## Local coding agent
+
+The agent is a REPL over the same `lightlx` entrypoint. Default path: pick an
+MLX folder or Hub download, set a workspace, tools run against that tree.
+Resident MLX sets `native_tools=True` so OpenAI tool schemas go into
+`apply_chat_template(..., tools=)`; parsed output still uses
+`parse_text_tool_calls`. If the template rejects `tools=`, the text-tool prompt
+is injected. Streaming MLX stays on text tools.
+
+Remote servers (Ollama / LM Studio / custom) are the same agent when
+`LIGHTLX_REMOTE=1`.
 
 ### Single-slot local GPUs
 
@@ -187,8 +233,9 @@ no `[DONE]` and no text — which used to look like a successful empty reply.
 
 LightLX therefore:
 
-- sets `parallel_safe = False` on LM Studio (and MLX), so tools/`task` run
-  **one at a time**;
+- sets `parallel_safe = False` on LM Studio and MLX, so tools/`task` run
+  **one at a time** (prompts say one subagent after another, not same-turn
+  parallel);
 - treats a stream that ends without `[DONE]` as `disconnected`;
 - retries **once** on an empty completion, then status `empty` with a visible
   line (“model returned nothing”);
@@ -210,10 +257,20 @@ There is no silent “looks done” with nothing to accept.
 
 ### Terminal UI
 
-Default input is a normal `›` prompt so replies cannot be painted onto a
-sticky footer and wiped. Set `LIGHTLX_STICKY_BAR=1` to try the two-row footer
-(context meter). DECSTBM + cursor-save is unreliable across macOS Terminal
-profiles; the grey block covering the whole window was that path failing.
+The agent uses a two-row sticky footer (input + context meter) and a slash
+palette when you type `/`. DECSTBM + cursor-save is unreliable across some
+macOS Terminal profiles (a grey block covering the window was that path
+failing). Set `LIGHTLX_STICKY_BAR=0` to fall back to a plain `›` prompt.
+
+Subagents emit `subagent_start` / `subagent_step` / `subagent_end`. The UI
+shows a pulsing bar and the live step count while they run, and stops the
+animation before printing tool/text lines so the bar cannot overwrite them.
+
+### State persistence
+
+`~/.lightlx/state.json` is written atomically: serialize to a tempfile in the
+same directory, `fsync`, then `os.replace`. A crash mid-save cannot leave an
+empty or truncated file.
 
 ### Brain
 
@@ -228,3 +285,22 @@ the model only narrated, dumped a file in chat, or searched without
 `write_file`/`edit_file`, LightLX injects a sequential check-in (up to 6)
 instead of returning to `›`. `/kickoff` and questions skip this. After 6
 failed check-ins the status is `incomplete`, not `done`.
+
+---
+
+## Host / worker boundary (macOS Workbench Phase 1)
+
+The terminal CLI remains the default interactive entrypoint. Inference, catalog,
+downloads, trust, and agent turns also live behind UI-independent modules so a
+native host can drive the same core:
+
+| Layer | Role |
+|---|---|
+| `lightlx.paths` | Configurable state root (`~/.lightlx` by default; Application Support in the app) |
+| `lightlx.inference` | `build_model` / `load_tokenizer` / `generate` + cancel tokens — no StatusLine / stdout progress |
+| `lightlx.service` | Non-interactive catalog, downloads, trust Ask/Auto, agent facade |
+| `lightlx.worker` | Supervised JSON-RPC 2.0 over stdin/stdout with `Content-Length` framing (`python -m lightlx.worker`) |
+
+Stdout is protocol-only; diagnostics go to stderr. The CLI adapts over the same
+inference path (TTY StatusLine wrapper). Spec:
+`docs/superpowers/specs/2026-09-08-lightlx-macos-workbench-design.md`.
