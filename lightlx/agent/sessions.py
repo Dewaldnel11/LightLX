@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from ..state import STATE_DIR
 
+# Module global — reassigned by lightlx.paths.configure().
 SESS_DIR = os.path.join(STATE_DIR, "sessions")
 
 

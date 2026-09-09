@@ -4,7 +4,10 @@
 import json
 import os
 
-STATE_DIR = os.path.expanduser("~/.lightlx")
+from .paths import get_state_dir
+
+# Module globals — reassigned by lightlx.paths.configure().
+STATE_DIR = get_state_dir()
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 
 DEFAULTS = {
