@@ -311,7 +311,7 @@ def unanswered_tool_calls(messages):
     return out
 
 
-def execute_tools(calls, registry, on_event=None, depth=0, parallel=True):
+def execute_tools(calls, registry, on_event=None, depth=0, parallel=True, permission_gate=None):
     results = [None] * len(calls)
 
     def work(i, call):
@@ -324,6 +324,8 @@ def execute_tools(calls, registry, on_event=None, depth=0, parallel=True):
             on_event("tool_start", name=call.name, detail=label, depth=depth, key=call.id)
         if spec is None:
             out = f"error: unknown tool {call.name!r}. available: {', '.join(sorted(registry))}"
+        elif permission_gate is not None and permission_gate(call.name, call.arguments or {}) != "allow":
+            out = f"error: permission denied for {call.name}"
         else:
             out = _run_one(spec, call.arguments)
         if on_event:
@@ -349,6 +351,19 @@ def execute_tools(calls, registry, on_event=None, depth=0, parallel=True):
     return results
 
 
+def _raise_if_cancelled(cancel):
+    if cancel is None:
+        return
+    check = getattr(cancel, "raise_if_cancelled", None) or getattr(cancel, "check", None)
+    if check:
+        check()
+        return
+    if callable(getattr(cancel, "is_set", None)) and cancel.is_set():
+        from ..inference.cancel import GenerationCancelled
+
+        raise GenerationCancelled()
+
+
 def run_agent(
     provider,
     messages,
@@ -364,6 +379,8 @@ def run_agent(
     deadline=None,
     on_checkpoint=None,
     completion_mode="auto",
+    cancel=None,
+    permission_gate=None,
 ):
     tools = [s.openai_tool() for s in registry.values()] if native_tools else None
     last = ""
@@ -387,12 +404,14 @@ def run_agent(
         outs = execute_tools(
             leftover, registry, on_event=on_event, depth=depth,
             parallel=getattr(provider, "parallel_safe", True),
+            permission_gate=permission_gate,
         )
         for call, out in zip(leftover, outs):
             messages.append(_tool_message(call, out))
         checkpoint()
 
     for _ in range(max_iters):
+        _raise_if_cancelled(cancel)
         steps += 1
         if deadline and time.time() > deadline:
             if on_event:
@@ -590,6 +609,7 @@ def run_agent(
         outs = execute_tools(
             comp.tool_calls, registry, on_event=on_event, depth=depth,
             parallel=getattr(provider, "parallel_safe", True),
+            permission_gate=permission_gate,
         )
         for call, out in zip(comp.tool_calls, outs):
             messages.append(_tool_message(call, out))
