@@ -48,6 +48,11 @@ class MessageReader:
             yield msg
 
     def _fill(self) -> bytes:
+        # Prefer read1() so PIPE/BufferedReader returns available bytes without
+        # blocking until the full size is satisfied (avoids stdin/stdout deadlock).
+        read1 = getattr(self._stream, "read1", None)
+        if read1 is not None:
+            return read1(4096) or b""
         read = getattr(self._stream, "read", None)
         if read is not None:
             return read(4096) or b""

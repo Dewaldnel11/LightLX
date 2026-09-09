@@ -75,6 +75,7 @@ class AgentServiceTests(unittest.TestCase):
             return_value=types.SimpleNamespace(content="hello", tool_calls=[], finish="stop")
         )
         provider.label = "fake"
+        provider.kind = "fake"
         provider.context_length = 8192
         from lightlx.agent.repl import AgentSession
 
@@ -160,6 +161,7 @@ class AgentServiceTests(unittest.TestCase):
             provider = MagicMock()
             provider.complete = complete
             provider.label = "fake"
+            provider.kind = "fake"
             provider.context_length = 8192
             from lightlx.agent.repl import AgentSession
 
