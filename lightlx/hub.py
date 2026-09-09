@@ -360,7 +360,7 @@ def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=
     ram_bytes = ram_bytes if ram_bytes is not None else total_ram_bytes()
     dest_root = models_dir(dest_root)
     if is_model_dir is None:
-        from .cli import is_model_dir as _imd
+        from .inference.model_dir import is_model_dir as _imd
         is_model_dir = _imd
 
     text = (raw or "").strip().strip("'\"")

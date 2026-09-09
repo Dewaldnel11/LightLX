@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .state import add_recent, add_recent_source, load_state, save_state
 from .agent.ui import ChatBar
+from .inference.model_dir import is_model_dir  # re-export
 
 BANNER = r"""
   _    _       _     _   _    __  __
@@ -116,13 +117,6 @@ def clean_path(p: str) -> str:
     p = p.strip("'\"").strip()
     p = p.replace("\\ ", " ")  # shell drag-and-drop escapes spaces
     return os.path.expanduser(p)
-
-
-def is_model_dir(d: str) -> bool:
-    if not d or not Path(d, "config.json").exists():
-        return False
-    p = Path(d)
-    return (p / "model.safetensors.index.json").exists() or any(p.glob("*.safetensors"))
 
 
 def pick_model(state) -> str | None:
