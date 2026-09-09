@@ -760,8 +760,11 @@ class MlxLocal:
     kind = "mlx"
     parallel_safe = False
 
-    def __init__(self, generate_fn, model, tok, eos, think=False, ctx_limit=32768, name="mlx"):
-        self._generate = generate_fn
+    def __init__(self, generate_fn=None, model=None, tok=None, eos=None, think=False, ctx_limit=32768, name="mlx"):
+        # Import from inference — never from cli (Workbench service path).
+        from lightlx.inference.generate import generate as inference_generate
+
+        self._generate = generate_fn or inference_generate
         self.model = model
         self.tok = tok
         self.eos = eos
@@ -770,10 +773,38 @@ class MlxLocal:
         self.label = name
         self.verbose = True
         self.context_length = ctx_limit
+        self._template_tools = None
+
+    def _chat_template_accepts_tools(self):
+        if self._template_tools is not None:
+            return self._template_tools
+        dummy = [{"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}}]
+        tok = getattr(self.model, "tokenizer", None) or self.tok
+        try:
+            tok.apply_chat_template(
+                [{"role": "user", "content": "x"}],
+                add_generation_prompt=True,
+                tools=dummy,
+            )
+            self._template_tools = True
+        except TypeError:
+            self._template_tools = False
+        except Exception:
+            self._template_tools = False
+        return self._template_tools
 
     def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None):
         from .parse import parse_text_tool_calls
-        flat = flatten_for_chat(messages)
+        from .prompts import TEXT_TOOLS
+
+        template_tools = None
+        if tools and not getattr(self.model, "streaming", True) and self._chat_template_accepts_tools():
+            payload = messages
+            template_tools = tools
+        else:
+            payload = flatten_for_chat(messages)
+            if tools:
+                payload = _ensure_text_tools(payload, tools, TEXT_TOOLS)
         buf = []
 
         def emit(t):
@@ -782,13 +813,46 @@ class MlxLocal:
                 on_text(t)
 
         text = self._generate(
-            self.model, self.tok, self.eos, flat, max_tokens,
-            verbose=False, think=self.think, ctx_limit=self.ctx_limit, on_token=emit,
+            self.model, self.tok, self.eos, payload, max_tokens,
+            think=self.think, ctx_limit=self.ctx_limit, on_token=emit,
+            tools=template_tools,
         )
         if not buf and text and on_text:
             on_text(text)
         content, calls = parse_text_tool_calls(text or "".join(buf))
         return Completion(content, calls, "tool_calls" if calls else "stop")
+
+
+def _openai_tool_list(tools):
+    lines = []
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name") or ""
+        desc = (fn.get("description") or "").strip()
+        props = ((fn.get("parameters") or {}).get("properties")) or {}
+        req = set((fn.get("parameters") or {}).get("required") or [])
+        args = []
+        for k, v in props.items():
+            mark = "" if k in req else "?"
+            args.append(f"{k}{mark}: {(v or {}).get('type', 'any')}")
+        extra = f" — {desc}" if desc else ""
+        lines.append(f"- {name}({', '.join(args)}){extra}")
+    return "\n".join(lines) if lines else "(none)"
+
+
+def _ensure_text_tools(messages, tools, template):
+    blob = template.format(tool_list=_openai_tool_list(tools))
+    out = [dict(m) for m in messages]
+    for m in out:
+        if m.get("role") == "system":
+            text = m.get("content") or ""
+            if "<tool_call>" in text or "Available tools:" in text:
+                return out
+            m["content"] = (text.rstrip() + "\n\n" + blob).strip()
+            return out
+    return [{"role": "system", "content": blob.strip()}] + out
 
 
 def flatten_for_chat(messages):

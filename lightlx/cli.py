@@ -1,6 +1,6 @@
 # LightLX CLI — fully input-driven. No flags:
 #
-#   lightlx          → menus and questions, then chat / agent
+#   lightlx          → menus and questions, then the agent REPL
 
 import json
 import os
@@ -28,8 +28,8 @@ HELP = """commands
   /think         toggle reasoning (deeper answers, much slower)
   /tokens N      set max tokens per reply
   /clear         forget the conversation, start fresh
-  /model         load a different model / backend (Ollama, LM Studio, …)
-  /agent         switch this local model into the full agent (tools + MCP)
+  /model         load a different local MLX folder or Hugging Face download
+  /agent         switch into the agent (tools + MCP) — startup already uses this
   /fast          GLM-5.2 only — 4-bit skeleton, reloads (~1.2× faster)
   /help          show this
   /exit          quit
@@ -152,36 +152,35 @@ def pick_model(state) -> str | None:
 
 def build_model(model_dir, max_layers, verbose, expert_cache_gb, pin_attn_layers, wired_gb,
                 skeleton_bits, prefetch=False, force_stream=False):
-    from mlx_lm.models.glm_moe_dsa import ModelArgs
-    from .model import StreamingGLM, _total_ram_gb
-    cfg = json.load(open(Path(model_dir) / "config.json"))
-    mtype = cfg.get("model_type")
-    size_gb = sum(p.stat().st_size for p in Path(model_dir).glob("*.safetensors")) / 1e9
-    fits = size_gb < 0.65 * _total_ram_gb()  # leave room for KV cache, activations, OS
+    from .inference.load import build_model as _build
+    from .model import _total_ram_gb
 
-    if fits and not force_stream and not max_layers:          # fits in RAM → resident (fast)
-        from .generic import ResidentModel
-        if verbose:
+    if verbose:
+        size_gb = sum(p.stat().st_size for p in Path(model_dir).glob("*.safetensors")) / 1e9
+        fits = size_gb < 0.65 * _total_ram_gb()
+        if fits and not force_stream and not max_layers:
             print(f"  {size_gb:.1f} GB — fits in memory, loading resident (fast)")
-        return ResidentModel(model_dir, verbose=verbose)
+        else:
+            why = "forced" if force_stream else ("debug" if max_layers else f"{size_gb:.0f} GB > memory")
+            print(f"  {why} — streaming from disk (slow but it runs)")
 
-    if verbose:                                               # too big → stream from disk
-        why = "forced" if force_stream else ("debug" if max_layers else f"{size_gb:.0f} GB > memory")
-        print(f"  {why} — streaming from disk (slow but it runs)")
-    if mtype == "glm_moe_dsa":
-        args = ModelArgs.from_dict(cfg)
-        if max_layers:
-            args.num_hidden_layers = min(max_layers, args.num_hidden_layers)
-        return StreamingGLM(model_dir, args, verbose=verbose, expert_cache_gb=expert_cache_gb,
-                            pin_attn_layers=pin_attn_layers, wired_gb=wired_gb, skeleton_bits=skeleton_bits,
-                            prefetch=prefetch)
-    from .generic import GenericStreamingModel
-    return GenericStreamingModel(model_dir, verbose=verbose, max_layers=max_layers)
+    return _build(
+        model_dir,
+        max_layers=max_layers,
+        verbose=verbose,
+        expert_cache_gb=expert_cache_gb,
+        pin_attn_layers=pin_attn_layers,
+        wired_gb=wired_gb,
+        skeleton_bits=skeleton_bits,
+        prefetch=prefetch,
+        force_stream=force_stream,
+    )
 
 
-def load_tokenizer(model_dir):
-    from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+def load_tokenizer(model_dir, *, trust_remote_code=True):
+    """CLI default keeps trust_remote_code=True for existing HF models."""
+    from .inference.load import load_tokenizer as _load
+    return _load(model_dir, trust_remote_code=trust_remote_code)
 
 
 def model_arch(model_dir):
@@ -194,32 +193,46 @@ def _fmt_eta(s: float) -> str:
     return f"{s:.0f}s" if s < 90 else f"{s/60:.1f}m"
 
 
-def _encode(tok, messages, think):
-    try:
-        enc = tok.apply_chat_template(messages, add_generation_prompt=True,
-                                      return_dict=True, enable_thinking=think)
-    except TypeError:  # tokenizer built without the enable_thinking kwarg
-        enc = tok.apply_chat_template(messages, add_generation_prompt=True, return_dict=True)
-    ids = enc["input_ids"]
-    if ids and isinstance(ids[0], list):
-        ids = ids[0]
-    return ids
+# Re-exports for tests and callers that still import helpers from cli.
+from .inference.generate import _encode, _ids_from_template, _trim_prompt  # noqa: E402,F401
 
 
-def generate(model, tok, eos, messages, max_tokens, verbose, think=False, ctx_limit=8192, on_token=None):
-    # `messages` is the whole conversation. Drop oldest turns if prompt + reply budget
-    # would overflow the context window, so multi-turn memory stays within bounds.
-    msgs = list(messages)
-    ids = _encode(tok, msgs, think)
-    while len(ids) + max_tokens > ctx_limit and len(msgs) > 1:
-        msgs = msgs[2:] if len(msgs) > 2 else msgs[-1:]  # drop an oldest user/assistant pair
-        ids = _encode(tok, msgs, think)
-    cache = model.make_cache()
+def _finish_generate(sl, t0, n, verbose, on_token, streaming, model):
+    sl.stop()
+    dt = time.time() - t0
+    if verbose:
+        extra = f" · {model.w.bytes_read/1e9:.0f} GB read" if streaming and getattr(model, "w", None) and model.w.bytes_read else ""
+        rate = n / max(dt, 1e-9)
+        speed = f"{rate:.2f} tok/s" if rate >= 0.01 else f"{dt/max(n,1):.0f}s/token"
+        print(_dim(f"\n\n  {n} tokens · {dt:.0f}s · {speed}{extra}"))
+    elif not on_token:
+        print()
 
+
+def generate(model, tok, eos, messages, max_tokens, verbose, think=False, ctx_limit=8192,
+             on_token=None, tools=None, cancel=None):
+    """TTY wrapper around inference.generate — StatusLine + prints when verbose."""
+    from .inference.generate import generate as infer_generate
+
+    streaming = getattr(model, "streaming", True)
     sl = StatusLine(enabled=verbose)
-    state = {"phase": "prefill", "tok": 0, "win": deque(maxlen=10)}
+    state = {"phase": "prefill", "tok": 0, "win": deque(maxlen=10), "n": 0}
+    pieces = []
 
-    def on_layer(done, total, gb_read, elapsed):
+    def token_cb(piece):
+        pieces.append(piece)
+        state["n"] += 1
+        state["tok"] = state["n"]
+        state["phase"] = "decode"
+        state["win"] = deque(maxlen=10)
+        if on_token:
+            on_token(piece)
+        else:
+            sl.emit(piece)
+
+    def layer_cb(done, total, gb_read, elapsed):
+        if done <= 1:
+            state["win"] = deque(maxlen=10)
         win = state["win"]
         win.append((elapsed, gb_read))
         e0, b0 = win[0]
@@ -230,53 +243,37 @@ def generate(model, tok, eos, messages, max_tokens, verbose, think=False, ctx_li
             state["last"] = (gbps, eta)
         else:
             # window just reset (layer 1 of a token) -> reuse the previous reading
-            # instead of flashing 0.00 GB/s · ~0s
             gbps, eta = state.get("last", (0.0, 0.0))
         head = "prefill" if state["phase"] == "prefill" else f"tok {state['tok']}/{max_tokens}"
         sl.update(f"{head} · layer {done}/{total} · {gbps:.2f} GB/s · ~{_fmt_eta(eta)} left")
 
-    streaming = getattr(model, "streaming", True)
     label = "reasoning — long" if think else "direct"
     if verbose:
-        print(_dim(f"\n{'streaming from disk · ' if streaming else 'resident · '}{label}\n"))
+        mode = "streaming from disk" if streaming else "resident"
+        print(_dim(f"\n{mode} · {label}\n"))
     sl.start()
     sl.update("thinking…")
     t0 = time.time()
-    n = 0
-    gen_ids = []
-    import mlx.core as mx
+    stopped = False
+    text = ""
     try:
-        state["win"] = deque(maxlen=10)
-        logits = model(mx.array([ids]), cache, on_layer=on_layer)
-        state["phase"] = "decode"
-        for _ in range(max_tokens):
-            nxt = int(mx.argmax(logits[0, -1]))
-            if nxt in eos:
-                break
-            piece = tok.decode([nxt])
-            if on_token:
-                on_token(piece)
-            else:
-                sl.emit(piece)
-            gen_ids.append(nxt)
-            n += 1
-            state["tok"] = n
-            state["win"] = deque(maxlen=10)
-            logits = model(mx.array([[nxt]]), cache, on_layer=on_layer)
+        text = infer_generate(
+            model, tok, eos, messages, max_tokens,
+            think=think, ctx_limit=ctx_limit,
+            on_token=token_cb,
+            on_layer=layer_cb if streaming else None,
+            tools=tools, cancel=cancel,
+        )
     except KeyboardInterrupt:
         sl.stop()
+        stopped = True
         print(_dim("\n— stopped —"))
-        return tok.decode(gen_ids).strip() if gen_ids else ""  # keep partial reply in history
-    sl.stop()
-    dt = time.time() - t0
-    if verbose:
-        extra = f" · {model.w.bytes_read/1e9:.0f} GB read" if streaming and model.w.bytes_read else ""
-        rate = n / max(dt, 1e-9)
-        speed = f"{rate:.2f} tok/s" if rate >= 0.01 else f"{dt/max(n,1):.0f}s/token"  # s/tok for slow streamed runs
-        print(_dim(f"\n\n  {n} tokens · {dt:.0f}s · {speed}{extra}"))
-    elif not on_token:
-        print()
-    return tok.decode(gen_ids).strip()
+        return (text or "".join(pieces)).strip()
+    finally:
+        if not stopped:
+            sl.stop()
+    _finish_generate(StatusLine(enabled=False), t0, state["n"], verbose, on_token, streaming, model)
+    return text
 
 
 # ---------------------------------------------------------------- session
@@ -321,6 +318,11 @@ class Session:
         self.name = nice_name(model_dir)
         self.arch = model_arch(model_dir)
         self.history = []  # fresh conversation per loaded model
+        if hasattr(self.model, "gen_cfg"):
+            from .sampler import format_sampler_line, overlay_user_sampler
+            vendor = getattr(self.model, "gen_cfg_vendor", None) or self.model.gen_cfg
+            self.model.gen_cfg = overlay_user_sampler(dict(vendor), self.state.get("prefs") or {})
+            print(_dim("  " + format_sampler_line(self.model.gen_cfg)))
         add_recent(self.state, model_dir)
         add_recent_source(self.state, "mlx", model_dir, self.name)
         self.persist()
@@ -409,6 +411,43 @@ def switch_model(sess) -> bool:
     return True
 
 
+def _sampler_label(sess):
+    from .sampler import format_sampler_line
+    cfg = getattr(getattr(sess, "model", None), "gen_cfg", None)
+    if cfg:
+        return format_sampler_line(cfg)
+    user = (sess.state.get("prefs") or {}).get("sampler") or {}
+    if user:
+        return "user override"
+    return "vendor (on load)"
+
+
+def _set_sampler(sess):
+    from .sampler import format_sampler_line, overlay_user_sampler
+    prefs = sess.state.setdefault("prefs", {})
+    user = dict(prefs.get("sampler") or {})
+    print(_dim("  sampler override — blank keeps current, 'vendor' clears to the model card"))
+    try:
+        raw = input(_dim(f"  temperature (now {user.get('temperature', 'vendor')}) › ")).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if raw.lower() in ("vendor", "reset", "clear", "-"):
+        prefs["sampler"] = {}
+        print(_dim("  sampler = vendor"))
+    elif raw:
+        try:
+            user["temperature"] = float(raw)
+            prefs["sampler"] = user
+        except ValueError:
+            print(_dim("  enter a number, or vendor"))
+            return
+    if getattr(sess, "model", None) is not None and hasattr(sess.model, "gen_cfg"):
+        vendor = getattr(sess.model, "gen_cfg_vendor", None) or {}
+        sess.model.gen_cfg = overlay_user_sampler(dict(vendor), prefs)
+        print(_dim("  " + format_sampler_line(sess.model.gen_cfg)))
+    sess.persist()
+
+
 def settings_menu(sess) -> str:
     """Returns 'quit' if the user chose to quit, else '' (back to chat)."""
     while True:
@@ -419,6 +458,7 @@ def settings_menu(sess) -> str:
         print(f"   4  Force stream   {_bold('on' if sess.force_stream else 'off')}   {_dim('even if it fits in RAM')}")
         if sess.is_glm:
             print(f"   5  Fast mode      {_bold('on' if sess.fast else 'off')}   {_dim('4-bit skeleton, reloads')}")
+        print(f"   t  Sampler        {_dim(_sampler_label(sess))}")
         print(f"   q  Quit LightLX")
         try:
             c = input("  " + _bold("›") + " ").strip().lower()
@@ -440,6 +480,8 @@ def settings_menu(sess) -> str:
             print(_dim("  will apply on next load — /model to reload"))
         elif c == "5" and sess.is_glm:
             toggle_fast(sess)
+        elif c == "t":
+            _set_sampler(sess)
         elif c in ("q", "quit"):
             return "quit"
         else:
@@ -510,8 +552,21 @@ def repl(sess):
             bar.busy = True
             bar.refresh()
             t0 = time.time()
-            reply = generate(sess.model, sess.tok, sess.eos, sess.history, sess.max_tokens,
-                             verbose=True, think=sess.think, ctx_limit=sess.ctx_limit)
+            try:
+                reply = generate(sess.model, sess.tok, sess.eos, sess.history, sess.max_tokens,
+                                 verbose=True, think=sess.think, ctx_limit=sess.ctx_limit)
+            except KeyboardInterrupt:
+                print(_dim("\n— stopped —"))
+                sess.history.pop()
+                bar.busy = False
+                bar.refresh()
+                continue
+            except Exception as e:
+                print(_dim(f"\n  {type(e).__name__}: {e}"))
+                sess.history.pop()
+                bar.busy = False
+                bar.refresh()
+                continue
             dt = time.time() - t0
             if reply:
                 sess.history.append({"role": "assistant", "content": reply})
@@ -539,88 +594,38 @@ def _remember(state, source):
     save_state(state)
 
 
-def _ask_choice(title, options, allow_back=True):
-    print("\n  " + _bold(title) + (_dim("   number · Enter to back") if allow_back else ""))
-    for i, (label, hint) in enumerate(options, 1):
-        extra = f"   {_dim(hint)}" if hint else ""
-        print(f"   {i}  {label}{extra}")
-    while True:
-        try:
-            raw = input("  " + _bold("›") + " ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            return None
-        if allow_back and raw in ("", "b", "back", "q"):
-            return None
-        if raw.isdigit() and 1 <= int(raw) <= len(options):
-            return int(raw) - 1
-        print(_dim("  pick a number"))
-
-
 def _workspace_for(state, carry):
-    if carry is not None:
-        if isinstance(carry, dict) and carry.get("workspace") and os.path.isdir(carry["workspace"]):
-            return carry["workspace"]
-        ws = getattr(getattr(carry, "ws", None), "root", None)
-        if ws and os.path.isdir(str(ws)):
-            return str(ws)
-        saved = state["prefs"].get("workspace")
-        if saved and os.path.isdir(saved):
-            return saved
-        return os.getcwd()
-    return _ask_workspace(state, carry)
-
-
-def _ask_workspace(state, carry=None):
-    cwd = os.getcwd()
-    saved = state["prefs"].get("workspace") or ""
-    carried = ""
-    if isinstance(carry, dict):
-        carried = carry.get("workspace") or ""
+    """Last session folder, then saved prefs, then cwd. Never a blocking picker."""
+    candidates = []
+    if isinstance(carry, dict) and carry.get("workspace"):
+        candidates.append(carry["workspace"])
     elif carry is not None:
         ws = getattr(getattr(carry, "ws", None), "root", None)
-        carried = str(ws) if ws else ""
-    choices = []
-    paths = []
-    for p, label in ((cwd, "this folder"), (saved, "last used"), (carried, "from session")):
-        p = os.path.abspath(os.path.expanduser(p)) if p else ""
-        if not p or not os.path.isdir(p) or p in paths:
-            continue
-        choices.append((p, label))
-        paths.append(p)
-    choices.append(("other", "type a path"))
-    pick = _ask_choice("Workspace", [(c[0] if c[0] != "other" else "somewhere else", c[1]) for c in choices], allow_back=False)
-    if pick is None:
-        return cwd
-    chosen = choices[pick][0]
-    if chosen != "other":
-        state["prefs"]["workspace"] = chosen
-        return chosen
-    try:
-        raw = input(_dim("  folder › ")).strip()
-    except (EOFError, KeyboardInterrupt):
-        return cwd
-    path = os.path.abspath(os.path.expanduser(clean_path(raw) if raw else cwd))
-    if not os.path.isdir(path):
-        print(_dim(f"  not a directory — using {cwd}"))
-        return cwd
-    state["prefs"]["workspace"] = path
-    return path
-
-
-def _ask_mlx_mode(carry):
-    if carry:
-        return "agent"
-    pick = _ask_choice("Use this model as", [
-        ("Chat", "just talk"),
-        ("Agent", "files, tools, MCP, subagents"),
-    ], allow_back=False)
-    return "agent" if pick == 1 else "chat"
+        if ws:
+            candidates.append(str(ws))
+    saved = (state.get("prefs") or {}).get("workspace")
+    if saved:
+        candidates.append(saved)
+    candidates.append(os.getcwd())
+    for raw in candidates:
+        path = os.path.abspath(os.path.expanduser(raw)) if raw else ""
+        if path and os.path.isdir(path):
+            state.setdefault("prefs", {})["workspace"] = path
+            return path
+    return os.getcwd()
 
 
 def _run_agent(provider, state, native_tools=True, carry=None, source=None, workspace=None):
     from .agent.repl import AgentSession, agent_repl, apply_record
     ws = workspace or state["prefs"].get("workspace") or os.getcwd()
-    sess = AgentSession(provider, ws, state["prefs"], native_tools=native_tools, source=source)
+    sess = AgentSession(
+        provider,
+        ws,
+        state["prefs"],
+        native_tools=native_tools,
+        source=source,
+        on_prefs_change=lambda: save_state(state),
+    )
     old_label = None
     if isinstance(carry, dict) and carry.get("history") is not None:
         apply_record(sess, carry)
@@ -644,8 +649,9 @@ def _run_agent(provider, state, native_tools=True, carry=None, source=None, work
 
 def _mlx_provider(sess):
     from .agent.providers import MlxLocal
+    from .inference.generate import generate as infer_generate
     return MlxLocal(
-        generate, sess.model, sess.tok, sess.eos,
+        infer_generate, sess.model, sess.tok, sess.eos,
         think=sess.think, ctx_limit=sess.ctx_limit, name=sess.name,
     )
 
@@ -681,9 +687,13 @@ def main():
                 print(_dim(f"  {e}"))
                 return
             ws = _workspace_for(state, carry)
-            action, agent_sess = _run_agent(
-                provider, state, native_tools=True, carry=carry, source=source, workspace=ws,
-            )
+            try:
+                action, agent_sess = _run_agent(
+                    provider, state, native_tools=True, carry=carry, source=source, workspace=ws,
+                )
+            except Exception as e:
+                print(_dim(f"\n  agent error: {type(e).__name__}: {e}"))
+                break
             if action == "switch":
                 carry = agent_sess
                 source = pick_source(state, is_model_dir, lambda: pick_model(state))
@@ -692,22 +702,17 @@ def main():
 
         sess = Session(state)
         sess.load(source["path"])
-        mode = _ask_mlx_mode(carry)
-        if mode == "agent":
-            ws = _workspace_for(state, carry)
+        ws = _workspace_for(state, carry)
+        native = not getattr(sess.model, "streaming", True)
+        try:
             action, agent_sess = _run_agent(
-                _mlx_provider(sess), state, native_tools=False, carry=carry, source=source, workspace=ws,
+                _mlx_provider(sess), state, native_tools=native, carry=carry, source=source, workspace=ws,
             )
-        else:
-            action, agent_sess = repl(sess), None
+        except Exception as e:
+            print(_dim(f"\n  agent error: {type(e).__name__}: {e}"))
+            sess.persist()
+            break
         sess.persist()
-        if action == "agent":
-            ws = _workspace_for(state, carry)
-            action, agent_sess = _run_agent(
-                _mlx_provider(sess), state, native_tools=False,
-                carry=agent_sess if agent_sess is not None else sess,
-                source=source, workspace=ws,
-            )
         if action == "switch":
             carry = agent_sess if agent_sess is not None else sess
             source = getattr(sess, "_pending_source", None)
