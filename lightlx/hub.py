@@ -237,6 +237,13 @@ def looks_like_gguf_input(raw):
     return False
 
 
+def _emit(on_progress, phase, message="", *, bytes_done=0, bytes_total=0, progress=None):
+    if on_progress:
+        on_progress(phase, bytes_done=bytes_done, bytes_total=bytes_total, message=message)
+    elif progress:
+        progress(message)
+
+
 def _log(msg, progress):
     if progress:
         progress(msg)
@@ -260,67 +267,107 @@ def _list_mlx_community(api, repo_id):
     return ids
 
 
-class _HubTqdm:
-    """Minimal tqdm stand-in so snapshot_download can report bytes/%."""
+def _check_cancel(cancel):
+    if cancel is None:
+        return
+    check = getattr(cancel, "raise_if_cancelled", None) or getattr(cancel, "check", None)
+    if callable(check):
+        check()
+    elif callable(getattr(cancel, "is_set", None)) and cancel.is_set():
+        from .inference.cancel import GenerationCancelled
+        raise GenerationCancelled()
 
-    def __init__(self, iterable=None, total=None, desc=None, unit=None, **kwargs):
-        self.iterable = iterable
-        self.total = total or 0
-        self.n = 0
-        self.desc = desc or ""
-        self._last = -1
 
-    def __iter__(self):
-        for x in self.iterable or []:
-            yield x
-            self.update(1)
+def _make_hub_tqdm(on_progress=None, cancel=None):
+    """Build a tqdm stand-in. Structured callback suppresses stdout writes."""
 
-    def update(self, n=1):
-        self.n += n
-        if not self.total:
-            return
-        pct = int(100 * self.n / self.total)
-        if pct == self._last and n > 0:
-            return
-        self._last = pct
-        label = f"{self.desc} " if self.desc else ""
-        sys.stdout.write(
-            f"\r  {label}{self.n / 1e9:.2f} / {self.total / 1e9:.2f} GB ({pct}%)"
-        )
-        sys.stdout.flush()
+    class _HubTqdm:
+        def __init__(self, iterable=None, total=None, desc=None, unit=None, **kwargs):
+            self.iterable = iterable
+            self.total = total or 0
+            self.n = 0
+            self.desc = desc or ""
+            self._last = -1
 
-    def close(self):
-        if self.total:
-            sys.stdout.write("\n")
+        def __iter__(self):
+            for x in self.iterable or []:
+                yield x
+                self.update(1)
+
+        def update(self, n=1):
+            if cancel is not None:
+                check = getattr(cancel, "raise_if_cancelled", None) or getattr(cancel, "check", None)
+                if callable(check):
+                    check()
+                elif callable(getattr(cancel, "is_set", None)) and cancel.is_set():
+                    from .inference.cancel import GenerationCancelled
+                    raise GenerationCancelled()
+            self.n += n
+            if not self.total:
+                if on_progress:
+                    on_progress(
+                        "download",
+                        bytes_done=int(self.n),
+                        bytes_total=0,
+                        message=self.desc or "",
+                    )
+                return
+            pct = int(100 * self.n / self.total)
+            if pct == self._last and n > 0:
+                return
+            self._last = pct
+            if on_progress:
+                on_progress(
+                    "download",
+                    bytes_done=int(self.n),
+                    bytes_total=int(self.total),
+                    message=self.desc or "",
+                )
+                return
+            label = f"{self.desc} " if self.desc else ""
+            sys.stdout.write(
+                f"\r  {label}{self.n / 1e9:.2f} / {self.total / 1e9:.2f} GB ({pct}%)"
+            )
             sys.stdout.flush()
 
-    def __enter__(self):
-        return self
+        def close(self):
+            if self.total and not on_progress:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
 
-    def __exit__(self, *exc):
-        self.close()
+        def __enter__(self):
+            return self
 
-    def set_description(self, *a, **k):
-        if a:
-            self.desc = a[0]
+        def __exit__(self, *exc):
+            self.close()
 
-    def set_postfix(self, *a, **k):
-        pass
+        def set_description(self, *a, **k):
+            if a:
+                self.desc = a[0]
 
-    def refresh(self):
-        pass
+        def set_postfix(self, *a, **k):
+            pass
 
-    def clear(self):
-        pass
+        def refresh(self):
+            pass
 
-    def reset(self, total=None):
-        if total is not None:
-            self.total = total
-        self.n = 0
-        self._last = -1
+        def clear(self):
+            pass
 
-    def unpause(self):
-        pass
+        def reset(self, total=None):
+            if total is not None:
+                self.total = total
+            self.n = 0
+            self._last = -1
+
+        def unpause(self):
+            pass
+
+    return _HubTqdm
+
+
+# Default tqdm class for CLI acquire (stdout progress).
+_HubTqdm = _make_hub_tqdm()
 
 
 def _needs_convert(path, is_model_dir):
@@ -334,10 +381,11 @@ def _needs_convert(path, is_model_dir):
     return not list(p.glob("*.safetensors"))
 
 
-def _convert_to_mlx(hf_dir, mlx_dir, quantize, progress):
+def _convert_to_mlx(hf_dir, mlx_dir, quantize, progress=None, on_progress=None):
     from mlx_lm.convert import convert
 
-    _log(f"  converting to MLX{' (4-bit)' if quantize else ''}…", progress)
+    msg = f"  converting to MLX{' (4-bit)' if quantize else ''}…"
+    _emit(on_progress, "convert", msg, progress=progress)
     kwargs = {"hf_path": hf_dir, "mlx_path": mlx_dir, "quantize": quantize}
     if quantize:
         kwargs["q_bits"] = 4
@@ -355,8 +403,25 @@ def _dir_bytes(path):
     return total
 
 
-def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=print, api=None):
-    """Download (and convert if needed) into ~/.lightlx/models. Returns a local path."""
+def acquire(
+    raw,
+    *,
+    ram_bytes=None,
+    dest_root=None,
+    is_model_dir=None,
+    progress=print,
+    on_progress=None,
+    cancel=None,
+    api=None,
+):
+    """Download (and convert if needed) into ~/.lightlx/models. Returns a local path.
+
+    When ``on_progress`` is provided, progress is reported as structured
+    ``(phase, *, bytes_done, bytes_total, message)`` callbacks and stdout from
+    the download bar is suppressed. ``progress`` remains the CLI string logger.
+    """
+    if on_progress is not None and progress is print:
+        progress = None
     ram_bytes = ram_bytes if ram_bytes is not None else total_ram_bytes()
     dest_root = models_dir(dest_root)
     if is_model_dir is None:
@@ -383,8 +448,12 @@ def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=
         from huggingface_hub import HfApi
         api = HfApi()
 
+    _check_cancel(cancel)
+    _emit(on_progress, "resolve", f"  resolving {repo_id}", progress=progress)
+
     seen = set()
     while True:
+        _check_cancel(cancel)
         if repo_id in seen:
             raise HubError(f"could not resolve a downloadable MLX source for {repo_id}")
         seen.add(repo_id)
@@ -397,7 +466,7 @@ def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=
         card = getattr(info, "card_data", None)
         decision = resolve_download(repo_id, files, ram_bytes, mlx_ids=mlx_ids, card=card)
         if decision["action"] in ("gguf_source", "prefer"):
-            _log(f"  {decision['reason']}", progress)
+            _emit(on_progress, "resolve", f"  {decision['reason']}", progress=progress)
             repo_id = decision["repo_id"]
             continue
         repo_id = decision["repo_id"]
@@ -405,7 +474,7 @@ def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=
 
     dest = dest_for(repo_id, dest_root)
     if is_model_dir(dest):
-        _log(f"  already downloaded {dest}", progress)
+        _emit(on_progress, "verify", f"  already downloaded {dest}", progress=progress)
         return dest
 
     from huggingface_hub import snapshot_download
@@ -413,19 +482,25 @@ def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=
     partial = dest + ".partial"
     if os.path.isdir(partial):
         shutil.rmtree(partial, ignore_errors=True)
-    _log(f"  downloading {repo_id} → {dest}", progress)
+    _emit(on_progress, "download", f"  downloading {repo_id} → {dest}", progress=progress)
+    tqdm_class = _make_hub_tqdm(on_progress=on_progress, cancel=cancel)
     try:
         snapshot_download(
             repo_id=repo_id,
             local_dir=partial,
-            tqdm_class=_HubTqdm,
+            tqdm_class=tqdm_class,
         )
     except TypeError:
         snapshot_download(repo_id=repo_id, local_dir=partial)
     except Exception as e:
+        from .inference.cancel import GenerationCancelled
+        if isinstance(e, GenerationCancelled):
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
         shutil.rmtree(partial, ignore_errors=True)
         raise HubError(f"download failed: {e}") from e
 
+    _check_cancel(cancel)
     if os.path.isdir(dest):
         shutil.rmtree(dest, ignore_errors=True)
     os.replace(partial, dest)
@@ -434,15 +509,19 @@ def acquire(raw, *, ram_bytes=None, dest_root=None, is_model_dir=None, progress=
         mlx_dest = dest if dest.endswith("-mlx") else dest + "-mlx"
         quantize = not fits_budget(_dir_bytes(dest), ram_bytes)
         try:
-            _convert_to_mlx(dest, mlx_dest, quantize=quantize, progress=progress)
+            _convert_to_mlx(
+                dest, mlx_dest, quantize=quantize, progress=progress, on_progress=on_progress
+            )
         except Exception as e:
             raise HubError(
                 f"downloaded {repo_id} but could not convert to MLX: {e}"
             ) from e
+        _emit(on_progress, "verify", f"  verifying {mlx_dest}", progress=progress)
         if is_model_dir(mlx_dest):
             return mlx_dest
         raise HubError(f"conversion of {repo_id} did not produce an MLX model folder")
 
+    _emit(on_progress, "verify", f"  verifying {dest}", progress=progress)
     if not is_model_dir(dest):
         raise HubError(
             f"{repo_id} downloaded but is not an MLX/safetensors model folder"
