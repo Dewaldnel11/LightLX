@@ -145,7 +145,7 @@ The interface follows macOS accessibility settings, supports Reduce Motion and I
 
 ### Process boundary
 
-The SwiftUI app supervises one bundled Python worker process. They communicate through versioned newline-delimited JSON-RPC over stdin and stdout.
+The SwiftUI app supervises one bundled Python worker process. They communicate through versioned JSON-RPC 2.0 over stdin and stdout, using the same `Content-Length` framing pattern as LightLX's MCP transport. Framing permits arbitrary newlines in streamed text and tool output without making stdout ambiguous.
 
 This boundary is chosen because it:
 
@@ -261,6 +261,8 @@ Each long-running Python operation receives a cooperative cancellation token:
 
 Stop sends `chat.cancel`. The UI immediately enters Stopping. If no terminal event arrives within five seconds, it offers Force Restart Worker. Partial assistant text and the last checkpoint remain visible and recoverable.
 
+Cancellation escalation is cooperative cancel, then `SIGINT`, then terminate, and finally kill. The app never automatically replays an interrupted turn because it may already have executed mutating tools.
+
 ### Worker lifecycle
 
 The app starts the worker lazily when the first backend operation is needed. It waits for `worker.ready` with protocol and runtime versions.
@@ -303,7 +305,7 @@ The worker enforces policy independently of the Swift UI. UI confirmation is not
 
 ## State and migration
 
-App-owned data lives under `~/Library/Application Support/LightLX`. Cache and logs use the corresponding macOS Library locations. Model libraries remain in user-selected folders and are referenced by security-scoped bookmarks.
+App-owned data lives under `~/Library/Application Support/LightLX`. Cache and logs use the corresponding macOS Library locations. The Python state root becomes configurable at worker startup rather than being fixed to import-time `~/.lightlx` constants. Model libraries remain in user-selected folders and are referenced by security-scoped bookmarks.
 
 On first launch, the app detects `~/.lightlx` and offers migration. Migration:
 
@@ -320,17 +322,23 @@ State and session writes remain atomic. Swift view state is separate from Python
 The release artifact is an arm64-only macOS `.app` with:
 
 - SwiftUI executable;
-- bundled Python runtime;
-- pinned LightLX Python package and dependencies;
+- bundled Python 3.12 runtime;
+- pinned LightLX Python package and an exact arm64 wheelhouse for every dependency;
 - MLX native libraries compatible with the deployment target;
 - worker launcher and protocol metadata;
 - licenses and notices.
 
-The app is hardened-runtime signed and notarized. CI builds in a clean environment, verifies that no dependency resolves from the developer machine, signs nested libraries in the correct order, notarizes the archive, and runs a clean-user smoke test.
+The bundle preserves package metadata and runtime resources required by Transformers, tokenizers, MLX, and native extensions. It does not use a one-file freezer that extracts dependencies at launch.
+
+The app is hardened-runtime signed and notarized. CI builds in a clean environment, verifies that no dependency resolves from the developer machine, signs nested Mach-O libraries, Python extensions, the Python framework, and helper executable inside-out, signs the outer app last, notarizes the archive, and runs a clean-user smoke test.
 
 The application bundle never contains model weights. The app validates free disk space before downloads and supports moving the model library.
 
 The first release does not use the macOS App Sandbox because arbitrary user-selected workspaces, subprocess tools, MCP servers, and locally hosted model services conflict with sandbox constraints. Hardened runtime, explicit trust policy, canonical path enforcement, and user-visible tool approvals provide the safety boundary.
+
+Core model loading and chat require no system Python or package manager. Optional shell, Git, `npx`, and MCP workflows may depend on user-installed executables; the UI reports missing executables with setup guidance rather than failing the worker.
+
+Hugging Face model code is a separate trust boundary. Tokenizers load with `trust_remote_code=False` by default. If a model requires repository code, activation stops and presents the repository, pinned revision, files involved, and risk. Running that code requires explicit per-model approval and occurs only in the isolated Python worker; workspace Auto trust never grants model-code trust.
 
 ## Error handling
 
