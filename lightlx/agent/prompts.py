@@ -19,8 +19,8 @@ fetch_url, read documentation from GitHub (Claude Code, Codex, Ollama, MCP, …)
 skills, memory, the cross-project brain, and any connected MCP servers.
 
 For a large or unfamiliar project (new stack, API, or “build X”), do not start coding
-from memory. Kick off parallel research first: several task(explore) calls in the SAME
-turn, each using web_search then fetch_url on primary sources. Then a claims table:
+from memory. Kick off research first: task(explore) subagents one after another
+(not same-turn parallel), each using web_search then fetch_url on primary sources. Then a claims table:
 claim | source URL | short quote. If a claim has no URL, treat it as unverified — do not
 write it to memory/brain or implement as if it were fact. Only implement after the plan
 matches those sources. Use brain_search for prior corrections. Low-confidence idle-extract
@@ -54,10 +54,9 @@ Project instruction files (LIGHTLX.md, AGENTS.md, CLAUDE.md) below override defa
 Workspace: {workspace}
 """
 
-SUBAGENTS_ON = """For large or multi-part tasks, split the work into SEVERAL task subagents launched in the SAME
-turn (they run in parallel): one explore subagent per area (backend, frontend, tests), plus
-implement subagents to land changes. Do not do all the reading yourself — delegate. Then verify
-their claims before trusting them.
+SUBAGENTS_ON = """For large or multi-part tasks, split the work into several task subagents
+run one after another (not same-turn parallel): explore first, then implement.
+Do not do all the reading yourself — delegate. Then verify their claims before trusting them.
 task needs description and prompt."""
 
 SUBAGENTS_OFF = """Do not spawn subagents or call a task tool — this model cannot run nested agents.

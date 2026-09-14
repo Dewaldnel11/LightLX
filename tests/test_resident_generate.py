@@ -7,7 +7,20 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 
+_ORIGINAL_MODULES: dict = {}
+
+
+def tearDownModule():
+    for name, original in _ORIGINAL_MODULES.items():
+        if original is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = original
+    _ORIGINAL_MODULES.clear()
+
+
 def _install_mlx_stubs():
+    import importlib.machinery
     if "numpy" not in sys.modules:
         try:
             import numpy  # noqa: F401
@@ -23,8 +36,12 @@ def _install_mlx_stubs():
     ]
     mods = {}
     for name in names:
-        mods[name] = types.ModuleType(name)
-        sys.modules[name] = mods[name]
+        if name not in _ORIGINAL_MODULES:
+            _ORIGINAL_MODULES[name] = sys.modules.get(name)
+        mod = types.ModuleType(name)
+        mod.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
+        mods[name] = mod
+        sys.modules[name] = mod
     mods["mlx_lm.models.activations"].swiglu = MagicMock()
     mods["mlx_lm.models.base"].create_attention_mask = MagicMock()
     mods["mlx_lm.models.cache"].KVCache = MagicMock()

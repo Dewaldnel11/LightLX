@@ -304,3 +304,34 @@ native host can drive the same core:
 Stdout is protocol-only; diagnostics go to stderr. The CLI adapts over the same
 inference path (TTY StatusLine wrapper). Spec:
 `docs/superpowers/specs/2026-09-08-lightlx-macos-workbench-design.md`.
+
+## macOS Workbench Phase 2 boundary
+
+The native shell lives in `macos/LightLXWorkbench`. `LightLXWorkbenchCore`
+owns Content-Length framing, JSON-RPC envelopes, ordered notification events,
+restoration snapshots, and the supervised `WorkerClient`; the SwiftUI
+executable owns only window/navigation state. In development the client launches
+`python3 -m lightlx.worker`; the packaged app will resolve the bundled
+`lightlx-worker` executable and pass an Application Support state directory.
+
+The client treats `notifications/worker.ready` as the readiness handshake,
+correlates response IDs without replaying requests, drains stderr as bounded
+diagnostics, and surfaces unexpected exits as recovery state. The shell opens
+immediately from the last atomic `WorkbenchSnapshot` while the worker starts.
+Production chat turns run off the worker's stdin dispatch loop, so
+`chat.cancel` remains readable while inference or tools are running; worker
+output is serialized to prevent concurrent event frames from interleaving.
+Swift checks can be run without SwiftPM's restricted cache location with:
+
+```bash
+swiftc -typecheck -module-name LightLXWorkbenchCore \
+  -module-cache-path /private/tmp/lightlx-swift-cache \
+  macos/LightLXWorkbench/Sources/LightLXWorkbenchCore/*.swift
+```
+
+Packaging scaffolding is in `scripts/package_macos.sh`. It requires an
+arm64-only Python 3.12 runtime and locked wheelhouse through
+`LIGHTLX_PYTHON_RUNTIME` and `LIGHTLX_WHEELHOUSE`; signing is enabled with
+`LIGHTLX_SIGNING_IDENTITY`. The deterministic worker smoke test is
+`scripts/acceptance_worker.py`. Terminal CLI removal remains gated on the full
+clean-user packaged journeys in the Workbench specification.

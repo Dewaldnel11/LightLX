@@ -3,6 +3,7 @@
 
 import json
 import os
+import tempfile
 
 from .paths import get_state_dir
 
@@ -13,6 +14,7 @@ STATE_FILE = os.path.join(STATE_DIR, "state.json")
 DEFAULTS = {
     "recent_models": [],
     "recent_sources": [],
+    "downloads": [],
     "prefs": {
         "think": False,
         "max_tokens": 512,
@@ -36,23 +38,43 @@ def load_state() -> dict:
         return {
             "recent_models": list(s.get("recent_models", [])),
             "recent_sources": list(s.get("recent_sources", [])),
+            "downloads": list(s.get("downloads", [])),
             "prefs": {**DEFAULTS["prefs"], **s.get("prefs", {})},
         }
     except Exception:
         return {
             "recent_models": [],
             "recent_sources": [],
+            "downloads": [],
             "prefs": dict(DEFAULTS["prefs"]),
         }
 
 
 def save_state(state: dict) -> None:
+    """Atomic write: serialize to a temp file in STATE_DIR, fsync, then
+    os.replace() over state.json so a crash mid-write can never leave a
+    truncated file behind. Never raises — a failed save must not interrupt the user."""
+    temp_path = None
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
-        with open(STATE_FILE, "w") as f:
-            json.dump(state, f, indent=2)
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=STATE_DIR, prefix=".state.", suffix=".tmp",
+            delete=False, encoding="utf-8",
+        ) as tf:
+            temp_path = tf.name
+            json.dump(state, tf, indent=2)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(temp_path, STATE_FILE)
+        temp_path = None
     except Exception:
-        pass  # never let a state-write failure interrupt the user
+        pass
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 def add_recent(state: dict, path: str, keep: int = 6) -> None:

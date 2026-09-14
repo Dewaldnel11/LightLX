@@ -6,7 +6,7 @@ import time
 
 from .context import detect_context, estimate_tokens, handoff_note, maybe_compact, normalize_messages
 from .loop import SubagentLauncher, _fmt_dur, _git_snapshot, run_agent, seed_messages
-from .ui import ChatBar
+from .ui import ChatBar, ProgressSpinner
 from .providers import refresh_remote_provider, runtime_notice
 from .mcp import MCPHub, load_mcp_config
 from .memory import format_instructions, init_project, load_instructions
@@ -99,10 +99,20 @@ class _Spinner:
 
 
 class AgentSession:
-    def __init__(self, provider, workspace, prefs, on_switch=None, native_tools=True, source=None):
+    def __init__(
+        self,
+        provider,
+        workspace,
+        prefs,
+        on_switch=None,
+        native_tools=True,
+        source=None,
+        on_prefs_change=None,
+    ):
         self.provider = provider
         self.ws = Workspace(workspace)
         self.prefs = prefs
+        self.on_prefs_change = on_prefs_change
         self.on_switch = on_switch
         self.native_tools = native_tools
         self.allow_subagents = True
@@ -114,7 +124,8 @@ class AgentSession:
         self.session_id = None
         self.last_turn = None
         self.hub = MCPHub()
-        self.temperature = float(prefs.get("temperature") or 0.1)
+        raw_temperature = prefs.get("temperature")
+        self.temperature = float(0.1 if raw_temperature is None else raw_temperature)
         self.context_length = detect_context(provider)
         raw_max = prefs.get("agent_max_tokens", 0)
         try:
@@ -172,7 +183,16 @@ class AgentSession:
         if not self.history and not self.pending:
             return
         rec = record_from(self, self.source)
-        self.session_id = save_session(rec)
+        try:
+            self.session_id = save_session(rec)
+        except OSError:
+            # Session persistence must never take down the interactive REPL
+            # (for example on a read-only home directory).
+            return
+
+    def persist_preferences(self):
+        if self.on_prefs_change:
+            self.on_prefs_change()
 
     def tick_brain(self, busy=False):
         try:
@@ -238,17 +258,27 @@ def make_printer():
     read_group = {"active": False, "names": []}
     subagent_stack = {}
     spin = {"obj": None}
+    sub_spin = {"obj": None}
 
     def _stop_spin():
         if spin["obj"] is not None:
             spin["obj"].stop()
             spin["obj"] = None
 
+    def _stop_sub_spin():
+        if sub_spin["obj"] is not None:
+            sub_spin["obj"].stop()
+            sub_spin["obj"] = None
+
     def on_event(kind, text="", name="", detail="", depth=0, ok=True, **kw):
         pad = "  " + ("  " * depth)
         key = kw.get("key") or name
         if kind != "tool_stream":
             _stop_spin()
+        # ProgressSpinner paints \r over the current line — stop it before any
+        # other printer output so tool/text lines are not overwritten.
+        if kind not in ("subagent_start", "subagent_step"):
+            _stop_sub_spin()
         if kind == "tool_stream":
             if started["n"]:
                 print()
@@ -301,10 +331,19 @@ def make_printer():
                 print()
                 started["n"] = False
             subagent_stack[key] = detail
+            _stop_sub_spin()
+            sub_spin["obj"] = ProgressSpinner(detail or name or "subagent")
+            sub_spin["obj"].start()
+        elif kind == "subagent_step":
+            if sub_spin["obj"] is None:
+                sub_spin["obj"] = ProgressSpinner(subagent_stack.get(key) or detail or "subagent")
+                sub_spin["obj"].start()
+            sub_spin["obj"].update(kw.get("step", 0))
         elif kind == "subagent_end":
             if started["n"]:
                 print()
                 started["n"] = False
+            _stop_sub_spin()
             detail = subagent_stack.pop(key, detail)
             mark = _ok("✓") if ok else _err("✗")
             short = detail[:60] + ("…" if len(detail) > 60 else "")
@@ -365,6 +404,7 @@ def make_printer():
 
     def reset():
         _stop_spin()
+        _stop_sub_spin()
         started["n"] = False
         tool_stack.clear()
         read_group["active"] = False
@@ -402,7 +442,8 @@ def _tools_http_rejected(err):
 
 
 def _print_provider_error(err):
-    msg = str(err).strip()
+    msg = str(err).strip() or repr(err)
+    name = type(err).__name__
     if msg.startswith("500") and "1234" in msg:
         print(_dim(
             "\n  LM Studio returned 500 — the model was likely still busy from the "
@@ -410,6 +451,8 @@ def _print_provider_error(err):
             "Try again in a few seconds."
         ))
         return
+    if name not in ("RuntimeError", "ValueError") or not msg:
+        msg = f"{name}: {msg}"
     print(_dim(f"\n  {msg}"))
 
 
@@ -421,15 +464,6 @@ def _finish_turn(sess, result, dur=None):
         "dur": _fmt_dur(dur or 0),
         "status": getattr(result, "status", "done"),
     }
-    if sess.native_tools:
-        used = any(m.get("role") == "tool" for m in result.messages or [])
-        if used:
-            sess._idle_native = 0
-        else:
-            sess._idle_native = getattr(sess, "_idle_native", 0) + 1
-            if sess._idle_native >= 2:
-                sess.native_tools = False
-                print(_dim("  no tool calls in native mode — switching to text tool-call mode"))
     write_tools = {"write_file", "edit_file", "bash"}
     wrote = False
     for m in result.messages or []:
@@ -493,21 +527,21 @@ def resume_pending(sess, on_event):
 
 
 def run_turn(sess, user_text, on_event, completion_mode="auto"):
-    for line in sess.refresh_runtime(announce=True):
-        print(_dim("  " + line))
-    registry = _bind_events(sess, on_event)
-    sess.history.append({"role": "user", "content": user_text})
-    sess.history, _ = maybe_compact(
-        sess.provider, sess.history, sess.context_length, sess.max_tokens, on_event=on_event,
-    )
-    messages = seed_messages(
-        str(sess.ws.root), registry(kind="general", depth=0),
-        sess.history, tools_as_text=not sess.native_tools,
-        extra=sess.prompt_extra(), subagents=sess.allow_subagents,
-    )
-    sess.checkpoint(messages)
-    t0 = time.time()
     try:
+        for line in sess.refresh_runtime(announce=True):
+            print(_dim("  " + line))
+        registry = _bind_events(sess, on_event)
+        sess.history.append({"role": "user", "content": user_text})
+        sess.history, _ = maybe_compact(
+            sess.provider, sess.history, sess.context_length, sess.max_tokens, on_event=on_event,
+        )
+        messages = seed_messages(
+            str(sess.ws.root), registry(kind="general", depth=0),
+            sess.history, tools_as_text=not sess.native_tools,
+            extra=sess.prompt_extra(), subagents=sess.allow_subagents,
+        )
+        sess.checkpoint(messages)
+        t0 = time.time()
         result = run_agent(
             sess.provider, messages, registry(kind="general", depth=0),
             max_tokens=sess.max_tokens, temperature=sess.temperature,
@@ -518,6 +552,12 @@ def run_turn(sess, user_text, on_event, completion_mode="auto"):
         )
     except KeyboardInterrupt:
         print(_dim("\n— stopped — checkpoint saved. pick Resume next time."))
+        return None
+    except SystemExit as e:
+        _print_provider_error(RuntimeError(f"generation aborted ({e})"))
+        if not sess.pending and sess.history and sess.history[-1].get("role") == "user":
+            sess.history.pop()
+        sess.persist()
         return None
     except Exception as e:
         if sess.native_tools and _tools_http_rejected(e):
@@ -549,6 +589,7 @@ def settings_menu(sess):
         print(f"   3  Handoff model")
         print(f"   4  Reload MCP     {_dim(str(len(sess.hub.servers)) + ' connected')}")
         print(f"   5  Compact now    {_dim(str(estimate_tokens(sess.history)) + ' / ' + str(sess.context_length))}")
+        print(f"   t  Sampler        {_dim(_agent_sampler_label(sess))}")
         print("   q  Quit")
         try:
             c = input("  " + _bold("›") + " ").strip().lower()
@@ -563,9 +604,11 @@ def settings_menu(sess):
                 continue
             if val.lower() in ("auto", "max", "0"):
                 sess.max_tokens = sess.prefs["agent_max_tokens"] = 0
+                sess.persist_preferences()
                 print(_dim("  reply length = auto (model window)"))
             elif val.isdigit() and int(val) > 0:
                 sess.max_tokens = sess.prefs["agent_max_tokens"] = int(val)
+                sess.persist_preferences()
                 print(_dim(f"  reply length = {sess.max_tokens}"))
         elif c == "2":
             _set_workspace(sess)
@@ -576,6 +619,8 @@ def settings_menu(sess):
             print(_dim("  MCP reloaded"))
         elif c == "5":
             _do_compact(sess)
+        elif c == "t":
+            _set_agent_sampler(sess)
         elif c in ("q", "quit"):
             return "quit"
         else:
@@ -599,9 +644,48 @@ def _set_workspace(sess, arg=None):
     sess.ws = Workspace(path)
     os.chdir(path)
     sess.prefs["workspace"] = path
+    sess.persist_preferences()
     sess.reload_knowledge()
     sess._connect_mcp()
     print(_dim(f"  workspace = {path}"))
+
+
+def _agent_sampler_label(sess):
+    from ..sampler import format_sampler_line
+    model = getattr(sess.provider, "model", None)
+    cfg = getattr(model, "gen_cfg", None)
+    if cfg:
+        return format_sampler_line(cfg)
+    user = (sess.prefs or {}).get("sampler") or {}
+    return "user override" if user else "vendor (on load)"
+
+
+def _set_agent_sampler(sess):
+    from ..sampler import format_sampler_line, overlay_user_sampler
+    prefs = sess.prefs
+    user = dict(prefs.get("sampler") or {})
+    print(_dim("  sampler override — blank keeps current, 'vendor' clears to the model card"))
+    try:
+        raw = input(_dim(f"  temperature (now {user.get('temperature', 'vendor')}) › ")).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if raw.lower() in ("vendor", "reset", "clear", "-"):
+        prefs["sampler"] = {}
+        print(_dim("  sampler = vendor"))
+    elif raw:
+        try:
+            user["temperature"] = float(raw)
+            prefs["sampler"] = user
+        except ValueError:
+            print(_dim("  enter a number, or vendor"))
+            return
+    model = getattr(sess.provider, "model", None)
+    if model is not None and hasattr(model, "gen_cfg"):
+        vendor = getattr(model, "gen_cfg_vendor", None) or {}
+        model.gen_cfg = overlay_user_sampler(dict(vendor), prefs)
+        print(_dim("  " + format_sampler_line(model.gen_cfg)))
+    sess.persist()
+    sess.persist_preferences()
 
 
 def _do_compact(sess):
@@ -688,10 +772,12 @@ def _brain_cmd(sess, arg):
     rest = parts[1] if len(parts) > 1 else ""
     if cmd in ("on", "enable"):
         sess.prefs["brain.enabled"] = True
+        sess.persist_preferences()
         print(_dim("  brain idle extract ON (runs after sessions sit idle — not every turn)"))
         return
     if cmd in ("off", "disable"):
         sess.prefs["brain.enabled"] = False
+        sess.persist_preferences()
         print(_dim("  brain idle extract OFF"))
         return
     if cmd == "search":
@@ -725,6 +811,7 @@ def apply_record(sess, rec):
     sess.history = normalize_messages(list(rec.get("history") or []))
     pending = rec.get("pending")
     sess.pending = normalize_messages(pending) if pending else None
+    sess.kickoff_plan = rec.get("kickoff_plan") or None
     sess.session_id = rec.get("id")
     ws = rec.get("workspace")
     if ws and os.path.isdir(ws):
@@ -736,7 +823,11 @@ def apply_record(sess, rec):
 def agent_repl(sess, switch_cb=None):
     ctx = sess.context_length
     print(_dim(f"\n  {sess.provider.label}  ·  ctx {ctx}"))
-    print(_dim(f"  {sess.ws.root}"))
+    ws = str(sess.ws.root)
+    home = os.path.expanduser("~")
+    if ws.startswith(home):
+        ws = "~" + ws[len(home):]
+    print(_dim(f"  workspace · {ws} · /workspace to change"))
     for line in getattr(sess, "_notices", []) or []:
         print(_dim("  " + line))
     sess._notices = []
@@ -755,13 +846,29 @@ def agent_repl(sess, switch_cb=None):
 
     on_event.reset = printer.reset
     bar.start()
-    try:
-        if sess.pending:
-            bar.busy = True
-            bar.refresh()
-            resume_pending(sess, on_event)
+
+    def _busy_turn(fn):
+        printer.reset()
+        bar.busy = True
+        bar.refresh()
+        try:
+            return fn()
+        except KeyboardInterrupt:
+            print(_dim("\n— stopped —"))
+            return None
+        except Exception as e:
+            bar.park_output()
+            _print_provider_error(e)
+            return None
+        finally:
             bar.busy = False
             bar.refresh()
+
+    try:
+        if sess.pending:
+            def _resume():
+                resume_pending(sess, on_event)
+            _busy_turn(_resume)
         while True:
             try:
                 line = bar.readline().strip()
@@ -822,19 +929,14 @@ def agent_repl(sess, switch_cb=None):
                     print(_dim("  no kickoff plan is awaiting approval — run /kickoff first"))
                     continue
                 sess.kickoff_plan = None
-                printer.reset()
-                bar.busy = True
-                bar.refresh()
-                run_turn(
+                _busy_turn(lambda: run_turn(
                     sess,
                     "The user approved this kickoff plan. Implement it now. "
                     "Make the requested code changes, verify them, and report the results.\n\n"
                     + plan,
                     on_event,
                     completion_mode="implementation",
-                )
-                bar.busy = False
-                bar.refresh()
+                ))
                 continue
             if line == "/deny":
                 if sess.kickoff_plan:
@@ -847,17 +949,12 @@ def agent_repl(sess, switch_cb=None):
                 topic = line.partition(" ")[2].strip() or "(use the conversation so far)"
                 sk = sess.skills.get("kickoff")
                 body = expand_skill(sk, topic, workspace=str(sess.ws.root)) if sk else topic
-                printer.reset()
-                bar.busy = True
-                bar.refresh()
-                result = run_turn(
+                result = _busy_turn(lambda: run_turn(
                     sess,
                     "Follow the kickoff protocol. Topic:\n" + topic + "\n\n" + body,
                     on_event,
                     completion_mode="plan",
-                )
-                bar.busy = False
-                bar.refresh()
+                ))
                 plan = (getattr(result, "text", None) or "").strip()
                 if plan:
                     sess.kickoff_plan = plan
@@ -874,7 +971,7 @@ def agent_repl(sess, switch_cb=None):
                 if not sess.allow_subagents:
                     print(_dim("  this model cannot run nested subagents — work stays in this chat (inline)"))
                 else:
-                    print(_dim("  ask the model to use the task tool — several in one turn run in parallel"))
+                    print(_dim("  ask the model to use the task tool — subagents run one at a time"))
                     print(_dim("  types: explore (read-only) · implement · general"))
                 continue
             if line.startswith("/workspace"):
@@ -886,9 +983,11 @@ def agent_repl(sess, switch_cb=None):
                 parts = line.split()
                 if len(parts) == 2 and parts[1].lower() in ("auto", "max", "0"):
                     sess.max_tokens = sess.prefs["agent_max_tokens"] = 0
+                    sess.persist_preferences()
                     print(_dim("  reply length = auto (model window)"))
                 elif len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0:
                     sess.max_tokens = sess.prefs["agent_max_tokens"] = int(parts[1])
+                    sess.persist_preferences()
                     print(_dim(f"  reply length = {sess.max_tokens}"))
                 else:
                     print(_dim("  auto (model window)" if not sess.max_tokens else str(sess.max_tokens)))
@@ -948,26 +1047,17 @@ def agent_repl(sess, switch_cb=None):
                 name, _, rest = line[1:].partition(" ")
                 sk = sess.skills.get(name) or sess.skills.get(name.lower())
                 if sk and sk.user_invocable:
-                    printer.reset()
                     body = expand_skill(sk, rest, workspace=str(sess.ws.root))
-                    bar.busy = True
-                    bar.refresh()
-                    if sk.fork and sess.allow_subagents:
-                        run_turn(sess, f"Run this skill as a subagent (task tool, type {sk.agent_kind}):\n\n{body}", on_event)
-                    else:
+                    def _skill():
+                        if sk.fork and sess.allow_subagents:
+                            return run_turn(sess, f"Run this skill as a subagent (task tool, type {sk.agent_kind}):\n\n{body}", on_event)
                         if sk.fork and not sess.allow_subagents:
                             print(_dim("  subagents unavailable — running this skill inline"))
-                        run_turn(sess, body, on_event)
-                    bar.busy = False
-                    bar.refresh()
+                        return run_turn(sess, body, on_event)
+                    _busy_turn(_skill)
                     continue
                 print(_dim(f"  unknown command {line} — try /help or /skills"))
                 continue
-            printer.reset()
-            bar.busy = True
-            bar.refresh()
-            run_turn(sess, line, on_event)
-            bar.busy = False
-            bar.refresh()
+            _busy_turn(lambda: run_turn(sess, line, on_event))
     finally:
         bar.stop()

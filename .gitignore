@@ -14,6 +14,7 @@ venv/
 models/
 *.log
 .cache/
+tmp*/
 LIGHTLX.local.md
 CLAUDE.local.md
 .zcode/

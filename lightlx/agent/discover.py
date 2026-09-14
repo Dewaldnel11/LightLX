@@ -12,6 +12,21 @@ from .providers import (
 from .sessions import age, list_sessions, project_name
 
 
+def remote_ui_enabled():
+    v = os.environ.get("LIGHTLX_REMOTE", "").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
+def list_connect_kinds(remote=None):
+    """Default picker is MLX + Hub. Ollama / LM Studio / custom need LIGHTLX_REMOTE=1."""
+    if remote is None:
+        remote = remote_ui_enabled()
+    kinds = ["mlx", "huggingface"]
+    if remote:
+        kinds.extend(["ollama", "lmstudio", "openai"])
+    return kinds
+
+
 def _dim(s):
     return f"\033[2m{s}\033[0m"
 
@@ -100,20 +115,21 @@ def pick_custom():
     return {"kind": "openai", "model": model, "url": url.rstrip("/"), "api_key": key or None}
 
 
-def pick_source(state, is_model_dir, pick_local):
-    ollama_url = state["prefs"].get("ollama_url") or DEFAULT_OLLAMA
-    lm_url = state["prefs"].get("lmstudio_url") or DEFAULT_LMSTUDIO
-    lm_key = state["prefs"].get("lmstudio_api_key") or None
-    ollama = probe_ollama(ollama_url)
-    lmstudio = probe_lmstudio(lm_url, api_key=lm_key)
+def iter_recents(state, is_model_dir, remote=None, ollama=None, lmstudio=None):
+    if remote is None:
+        remote = remote_ui_enabled()
     recents = []
-    loaded_ids = set(_loaded_names(ollama) + _loaded_names(lmstudio))
+    loaded_ids = set()
+    if remote:
+        loaded_ids = set(_loaded_names(ollama) + _loaded_names(lmstudio))
     for s in state.get("recent_sources", []):
         if not s.get("kind") or not s.get("key"):
             continue
+        if not remote and s["kind"] != "mlx":
+            continue
         if s["kind"] == "mlx" and not is_model_dir(s["key"]):
             continue
-        if s["kind"] in ("lmstudio", "ollama") and loaded_ids:
+        if remote and s["kind"] in ("lmstudio", "ollama") and loaded_ids:
             key = s.get("key") or ""
             if not any(key == n or key.endswith(n) or n.endswith(key) for n in loaded_ids):
                 continue
@@ -121,6 +137,114 @@ def pick_source(state, is_model_dir, pick_local):
     if not recents:
         recents = [{"kind": "mlx", "key": p, "label": os.path.basename(p.rstrip("/"))}
                    for p in state.get("recent_models", []) if is_model_dir(p)]
+    return recents
+
+
+def pick_huggingface(is_model_dir):
+    from ..hub import CURATED, HubError, acquire, normalize_repo_id, preflight, search_models
+
+    def _preview(raw):
+        try:
+            pf = preflight(raw)
+        except HubError as e:
+            print(_dim(f"  {e}"))
+            return None
+        size_gb = (pf.get("weight_bytes") or 0) / 1e9
+        fit = "fits RAM ✓" if pf.get("fits_ram") else "over RAM budget"
+        disk = "" if pf.get("disk_ok", True) else " · low disk!"
+        sug = pf.get("suggested") or raw
+        if pf.get("action") == "too_big":
+            print(_dim(f"  ~{size_gb:.1f} GB · {fit}{disk}"))
+            print(_dim(f"  {pf.get('reason')}"))
+            return None
+        if sug != (normalize_repo_id(raw) or raw):
+            print(_dim(f"  ~{size_gb:.1f} GB · {fit}{disk} → will fetch {sug}"))
+            print(_dim(f"  {pf.get('reason') or ''}"))
+        else:
+            print(_dim(f"  ~{size_gb:.1f} GB · {fit}{disk}"))
+        try:
+            ok = _ask("download? [Y/n] ›").lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if ok in ("", "y", "yes"):
+            return sug
+        return None
+
+    print(_dim("\nDownload a Hugging Face model into ~/.lightlx/models"))
+    for i, rid in enumerate(CURATED, 1):
+        print(f"  {i}  {rid}")
+    print(_dim("\nPick a number, paste org/name, or 's <words>' to search.  (q to go back)"))
+    while True:
+        try:
+            raw = _ask()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if raw.lower() in ("q", "quit", "back", ""):
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= len(CURATED):
+            raw = CURATED[int(raw) - 1]
+        elif raw.lower().startswith("s ") or raw.lower() == "s":
+            hits = search_models(raw[1:].strip())
+            if not hits:
+                print(_dim("  no matches — try different words"))
+                continue
+            for j, hid in enumerate(hits, 1):
+                print(f"  {j}  {hid}")
+            print(_dim("Pick a number, or Enter to go back."))
+            try:
+                sel = _ask()
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if not sel.isdigit() or not 1 <= int(sel) <= len(hits):
+                continue
+            raw = hits[int(sel) - 1]
+        elif normalize_repo_id(raw) is None and not raw.lower().endswith(".gguf"):
+            print(_dim("  expected org/name  (example: mlx-community/Qwen3-8B-4bit)"))
+            continue
+        picked = _preview(raw)
+        if not picked:
+            continue
+        raw = picked
+        try:
+            path = acquire(raw, is_model_dir=is_model_dir)
+        except HubError as e:
+            print(_dim(f"  {e}"))
+            continue
+        except Exception as e:
+            print(_dim(f"  download failed: {e}"))
+            continue
+        if path and is_model_dir(path):
+            return {"kind": "mlx", "path": path}
+        print(_dim("  download did not produce a model folder"))
+
+
+def _try_hub_or_gguf(raw, is_model_dir):
+    from ..hub import HubError, acquire, looks_like_gguf_input, normalize_repo_id
+
+    if normalize_repo_id(raw) or looks_like_gguf_input(raw):
+        try:
+            path = acquire(raw, is_model_dir=is_model_dir)
+        except HubError as e:
+            print(_dim(f"  {e}"))
+            return False
+        except Exception as e:
+            print(_dim(f"  download failed: {e}"))
+            return False
+        if path and is_model_dir(path):
+            return {"kind": "mlx", "path": path}
+        print(_dim("  download did not produce a model folder"))
+        return False
+    return None
+
+
+def pick_source(state, is_model_dir, pick_local):
+    remote = remote_ui_enabled()
+    ollama_url = state["prefs"].get("ollama_url") or DEFAULT_OLLAMA
+    lm_url = state["prefs"].get("lmstudio_url") or DEFAULT_LMSTUDIO
+    lm_key = state["prefs"].get("lmstudio_api_key") or None
+    ollama = probe_ollama(ollama_url) if remote else None
+    lmstudio = probe_lmstudio(lm_url, api_key=lm_key) if remote else None
+    recents = iter_recents(state, is_model_dir, remote=remote, ollama=ollama, lmstudio=lmstudio)
 
     items = []
     print()
@@ -148,15 +272,21 @@ def pick_source(state, is_model_dir, pick_local):
         print()
 
     print("Connect")
-    items.append(("mlx", None))
-    print(f"  {len(items)}  Local MLX folder           {_dim('stream or resident')}")
-    items.append(("ollama", ollama))
-    print(f"  {len(items)}  Ollama                     {_dim(_backend_status(ollama, 'not running · ' + ollama_url))}")
-    items.append(("lmstudio", lmstudio))
-    print(f"  {len(items)}  LM Studio                  {_dim(_backend_status(lmstudio, 'not running · ' + lm_url))}")
-    items.append(("openai", None))
-    print(f"  {len(items)}  Custom OpenAI URL          {_dim('vLLM, llama.cpp, …')}")
-    print(_dim("\nPick a number — or drag in / paste a model folder.  (q to quit)"))
+    for kind in list_connect_kinds(remote=remote):
+        extra = None
+        if kind == "mlx":
+            label, hint = "Local MLX folder", "stream or resident"
+        elif kind == "huggingface":
+            label, hint = "Download Hugging Face", "paste org/name"
+        elif kind == "ollama":
+            extra, label, hint = ollama, "Ollama", _backend_status(ollama, "not running · " + ollama_url)
+        elif kind == "lmstudio":
+            extra, label, hint = lmstudio, "LM Studio", _backend_status(lmstudio, "not running · " + lm_url)
+        else:
+            label, hint = "Custom OpenAI URL", "vLLM, llama.cpp, …"
+        items.append((kind, extra))
+        print(f"  {len(items)}  {label:<28} {_dim(hint)}")
+    print(_dim("\nPick a number — or paste a model folder or Hugging Face org/name.  (q to quit)"))
 
     while True:
         try:
@@ -178,6 +308,11 @@ def pick_source(state, is_model_dir, pick_local):
                 if path:
                     return {"kind": "mlx", "path": path}
                 continue
+            if kind == "huggingface":
+                picked = pick_huggingface(is_model_dir)
+                if picked:
+                    return picked
+                continue
             if kind == "ollama":
                 picked = _pick_ollama(ollama, ollama_url)
                 if picked:
@@ -196,7 +331,14 @@ def pick_source(state, is_model_dir, pick_local):
         d = _clean(raw)
         if is_model_dir(d):
             return {"kind": "mlx", "path": d}
-        print(_dim(f"  not a model folder: {d}  — pick a number, paste a valid path, or q"))
+        hub = _try_hub_or_gguf(raw, is_model_dir)
+        if hub is None and d != raw:
+            hub = _try_hub_or_gguf(d, is_model_dir)
+        if hub:
+            return hub
+        if hub is False:
+            continue
+        print(_dim(f"  not a model folder: {d}  — pick a number, paste a path or org/name, or q"))
 
 
 def _from_recent(s, ollama_url, lm_url):

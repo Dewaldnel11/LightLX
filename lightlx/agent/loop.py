@@ -16,7 +16,7 @@ from .parse import (
 )
 from .prompts import format_tool_list, system_prompt
 from .providers import to_openai_messages
-from .tools import summarize_call
+from .tools import WORKSPACE_CHANGED_MARKER, summarize_call
 from .types import ToolCall
 
 MAX_ITERS = 80
@@ -98,6 +98,15 @@ def _tool_names_used(messages):
     return names
 
 
+def _bash_changed_workspace(messages):
+    return any(
+        m.get("role") == "tool"
+        and canonical_tool_name(m.get("name") or "") == "bash"
+        and WORKSPACE_CHANGED_MARKER in _msg_text(m)
+        for m in messages or []
+    )
+
+
 def completion_check_required(messages, user_goal, last_text, *, implementation_mode):
     if not implementation_mode:
         return None
@@ -111,9 +120,11 @@ def completion_check_required(messages, user_goal, last_text, *, implementation_
     wrote = _wrote_paths(messages)
     names = _tool_names_used(messages)
     edits = [n for n in names if n in _EDIT_TOOLS]
+    if _bash_changed_workspace(messages):
+        edits.append("bash")
     searches = [n for n in names if n in _SEARCH_TOOLS]
     if not edits:
-        return "no write_file/edit_file yet — the files are still not in the workspace"
+        return "no successful file-changing tool call yet — the files are still not in the workspace"
     if sig["action_promise"]:
         return "you described the next edit instead of calling the tool"
     if sig["unapplied_code"]:
@@ -272,23 +283,22 @@ def normalize_calls(calls, registry):
 
 def _run_one(spec, args):
     args = args or {}
+    schema = spec.parameters or {}
+    props = schema.get("properties") or {}
+    if schema.get("additionalProperties") is True or not props:
+        filtered = dict(args)
+    else:
+        filtered = {k: v for k, v in args.items() if k in props}
+    req = (spec.parameters or {}).get("required") or []
+    missing = [r for r in req if r not in filtered or filtered[r] is None]
+    if missing:
+        got = ", ".join(sorted(args)) or "(none)"
+        return (
+            f"error: {spec.name} missing required argument(s): {', '.join(missing)}. "
+            f"got: {got}. provide all of: {', '.join(req)}."
+        )
     try:
-        return spec.handler(**(args or {}))
-    except TypeError:
-        props = (spec.parameters or {}).get("properties") or {}
-        filtered = {k: v for k, v in (args or {}).items() if k in props}
-        try:
-            return spec.handler(**filtered)
-        except TypeError as e:
-            req = (spec.parameters or {}).get("required") or []
-            missing = [r for r in req if not (args or {}).get(r)]
-            if missing:
-                got = ", ".join(sorted(args or {})) or "(none)"
-                return (
-                    f"error: {spec.name} missing required argument(s): {', '.join(missing)}. "
-                    f"got: {got}. provide all of: {', '.join(req)}."
-                )
-            return f"error: {e}"
+        return spec.handler(**filtered)
     except Exception as e:
         return f"error: {e}\n{traceback.format_exc()[-800:]}"
 
@@ -334,7 +344,8 @@ def execute_tools(calls, registry, on_event=None, depth=0, parallel=True, permis
         return i, out
 
     try:
-        if parallel and len(calls) > 1:
+        safe_parallel = parallel and all(_tool_name(c) in _SEARCH_TOOLS for c in calls)
+        if safe_parallel and len(calls) > 1:
             with ThreadPoolExecutor(max_workers=min(8, len(calls))) as pool:
                 futs = [pool.submit(work, i, c) for i, c in enumerate(calls)]
                 for fut in as_completed(futs):
@@ -413,6 +424,8 @@ def run_agent(
     for _ in range(max_iters):
         _raise_if_cancelled(cancel)
         steps += 1
+        if depth >= 1 and on_event:
+            on_event("subagent_step", step=steps, depth=depth)
         if deadline and time.time() > deadline:
             if on_event:
                 on_event("error", text="timed out", depth=depth)
@@ -476,7 +489,10 @@ def run_agent(
                 spec = _lookup(registry, name)
                 args = tc.arguments if isinstance(tc, ToolCall) else {}
                 req = (getattr(spec, "parameters", None) or {}).get("required") or [] if spec else []
-                missing = [r for r in req if not (args or {}).get(r)]
+                missing = [
+                    r for r in req
+                    if r not in (args or {}) or (args or {}).get(r) is None
+                ]
                 if missing:
                     bad.append(f"{name} (missing {', '.join(missing)})")
             if bad:

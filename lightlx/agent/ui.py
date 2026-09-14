@@ -65,6 +65,60 @@ def _pct_color(pct) -> str:
     return "\033[38;5;114m"
 
 
+class ProgressSpinner:
+    """Pulsing progress bar shown while a subagent runs: `██████░░░░ label · step N`.
+
+    The bar sweeps back and forth on its own timer; `step` is the subagent's real
+    iteration count, fed in via update()."""
+
+    BAR_WIDTH = 10
+    TICK = 0.2
+
+    def __init__(self, label):
+        self.label = label
+        self.step = 0
+        self._frame = 0
+        self._stop = threading.Event()
+        self._t = None
+        self._tty = sys.stdout.isatty()
+
+    def start(self):
+        if not self._tty:
+            sys.stdout.write(f"\033[2m  ▸ subagent: {self.label}\033[0m\n")
+            sys.stdout.flush()
+            return
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._t.start()
+
+    def _bar(self):
+        w = self.BAR_WIDTH
+        pos = self._frame % (2 * w)
+        fill = pos if pos <= w else 2 * w - pos
+        return "█" * fill + "░" * (w - fill)
+
+    def _loop(self):
+        while not self._stop.is_set():
+            cols = shutil.get_terminal_size((80, 24)).columns
+            line = f"  {self._bar()} {self.label} · step {self.step}"[: max(12, cols - 1)]
+            sys.stdout.write(f"\r\033[K\033[2m{line}\033[0m")
+            sys.stdout.flush()
+            self._frame += 1
+            self._stop.wait(self.TICK)
+
+    def update(self, step):
+        self.step = int(step or 0)
+
+    def stop(self):
+        self._stop.set()
+        if self._t:
+            self._t.join(timeout=0.3)
+            self._t = None
+        if self._tty:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+
+
+
 def short_model(sess) -> str:
     provider = getattr(sess, "provider", None)
     label = getattr(provider, "label", None) or getattr(sess, "name", "") or ""
@@ -160,7 +214,7 @@ SLASH_COMMANDS = [
     ("/memory", "project auto-memory"),
     ("/menu", "settings"),
     ("/tools", "builtin + MCP tools"),
-    ("/task", "subagents (serial on LM Studio)"),
+    ("/task", "subagents (serial on MLX / LM Studio)"),
     ("/compact", "summarize older turns"),
     ("/tokens", "reply cap (auto|N)"),
     ("/workspace", "show or set folder"),
@@ -180,7 +234,7 @@ _SLASH_NEEDS_SPACE = {
     "/kickoff", "/tokens", "/workspace", "/brain", "/resume", "/import", "/docs",
 }
 
-MENU_MAX = 9
+MENU_MAX = 40
 
 
 def slash_catalog(sess=None):
@@ -264,13 +318,12 @@ class ChatBar:
     """Chat scrolls on top. Footer is two fixed rows: input, then status."""
 
     def __init__(self):
-        # DECSTBM scrolling and cursor-save sequences do not behave reliably
-        # across macOS Terminal profiles. A failed repaint can cover every
-        # response with the footer's background, which is worse than having no
-        # sticky status line. Keep the conventional, dependable terminal
-        # prompt by default; allow the experimental bar explicitly.
+        # The sticky footer (input row + status row + slash palette) is on by
+        # default in a real terminal. DECSTBM scrolling misbehaves in some
+        # macOS Terminal profiles; set LIGHTLX_STICKY_BAR=0 to fall back to a
+        # plain `›` prompt.
         self.enabled = bool(
-            os.environ.get("LIGHTLX_STICKY_BAR") == "1"
+            os.environ.get("LIGHTLX_STICKY_BAR", "1") != "0"
             and sys.stdout.isatty()
             and sys.stdin.isatty()
         )
@@ -279,8 +332,10 @@ class ChatBar:
         self.busy = False
         self._lock = threading.Lock()
         self._prev_winch = None
+        self._prev_hook = None
         self._input = ""
         self._menu_h = 0
+        self._winch_pending = False
 
     def attach(self, sess):
         self.sess = sess
@@ -301,20 +356,38 @@ class ChatBar:
         except Exception:
             self._prev_winch = None
         self._set_scroll(0)
+        self._prev_hook = sys.excepthook
+
+        def _hook(typ, val, tb):
+            try:
+                self.stop()
+            except Exception:
+                pass
+            prev = self._prev_hook or sys.__excepthook__
+            prev(typ, val, tb)
+
+        self._hook = _hook
+        sys.excepthook = _hook
         self.paint()
 
     def stop(self):
         if not self._on:
             return
         self._on = False
+        hook = getattr(self, "_hook", None)
+        if hook is not None and sys.excepthook is hook:
+            sys.excepthook = self._prev_hook or sys.__excepthook__
+        self._hook = None
+        self._prev_hook = None
         if self._prev_winch is not None:
             try:
                 signal.signal(signal.SIGWINCH, self._prev_winch)
             except Exception:
                 pass
         _, rows = self.size()
+        # Reset DECSTBM first so any traceback in the scroll region stays visible.
         sys.stdout.write("\033[r\033[0m\033[?25h")
-        sys.stdout.write(f"\033[{rows - 1};1H\033[2K\033[{rows};1H\033[2K\n")
+        sys.stdout.write(f"\033[{rows - 1};1H\033[2K\033[{rows};1H\033[2K")
         sys.stdout.flush()
 
     def _set_scroll(self, menu_h=0):
@@ -324,9 +397,9 @@ class ChatBar:
         sys.stdout.flush()
 
     def _winch(self, signum, frame):
-        if self._on:
-            self._set_scroll(self._menu_h)
-            self.paint()
+        # Do not paint from the signal handler: stdout + Metal during generate
+        # can abort the process with no Python traceback.
+        self._winch_pending = True
         prev = self._prev_winch
         if callable(prev):
             prev(signum, frame)
@@ -335,6 +408,14 @@ class ChatBar:
         _, rows = self.size()
         bottom, _, _, _ = footer_rows(rows, self._menu_h)
         sys.stdout.write(f"\033[{bottom};1H")
+        sys.stdout.flush()
+
+    def park_output(self):
+        """Move the cursor into the scroll region before printing an error."""
+        if not self._on:
+            return
+        self._park_chat()
+        sys.stdout.write("\033[0m\n")
         sys.stdout.flush()
 
     def paint(self):
@@ -352,6 +433,9 @@ class ChatBar:
     def refresh(self):
         if not self._on:
             return
+        if self._winch_pending:
+            self._winch_pending = False
+            self._set_scroll(self._menu_h)
         sys.stdout.write("\033[s")
         self.paint()
         sys.stdout.write("\033[u")
@@ -454,7 +538,7 @@ class ChatBar:
 
     def _render_footer(self, buf, hits, sel):
         cols, rows = self.size()
-        n = min(len(hits), MENU_MAX)
+        n = min(len(hits), MENU_MAX, max(1, rows - 5))
         scroll_bottom, menu_top, input_row, status_row = footer_rows(rows, n)
         old_h = self._menu_h
         self._menu_h = n

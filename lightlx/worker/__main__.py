@@ -35,7 +35,7 @@ def main(argv=None) -> int:
         stdout.write(encode_message(msg))
         stdout.flush()
 
-    worker = Worker(write=write, state_dir=state_dir)
+    worker = Worker(write=write, state_dir=state_dir, async_chat=True)
     # Announce readiness so the supervisor can proceed without a bootstrap race.
     try:
         worker.emit_ready(request_id="0")

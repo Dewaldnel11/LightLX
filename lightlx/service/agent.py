@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from ..agent.context import maybe_compact
+from ..agent.context import completion_tokens, estimate_tokens, maybe_compact
 from ..agent.loop import AgentResult, SubagentLauncher, run_agent, seed_messages
 from ..agent.sessions import hydrate_messages
 from ..agent.tools import BuiltinTools
@@ -39,6 +39,20 @@ def _finish_turn(sess, result, dur=None):
 
 def _tools_http_rejected(err):
     return str(err).lstrip().startswith("400")
+
+
+def _emit_context(sess, on_event):
+    if on_event is None:
+        return
+    history = getattr(sess, "history", None) or []
+    window = int(getattr(sess, "context_length", 0) or 8192)
+    cap = int(getattr(sess, "max_tokens", 0) or 0)
+    on_event(
+        "context.changed",
+        used=estimate_tokens(history),
+        window=window,
+        replyBudget=completion_tokens(history, window, cap),
+    )
 
 
 class AgentService:
@@ -116,6 +130,43 @@ class AgentService:
     def send(self, session, text, *, on_event, completion_mode="auto", cancel=None) -> AgentResult:
         """Run one user turn without terminal printers."""
         sess = session
+        command = text.strip()
+        kickoff = command == "/kickoff" or command.startswith("/kickoff ")
+        if command == "/approve":
+            plan = (getattr(sess, "kickoff_plan", None) or "").strip()
+            if not plan:
+                return self._local_reply(
+                    sess,
+                    command,
+                    "No kickoff plan is awaiting approval. Run /kickoff first.",
+                    "nothing_to_approve",
+                    on_event,
+                )
+            sess.kickoff_plan = None
+            text = (
+                "The user approved this kickoff plan. Implement it now. "
+                "Make the requested code changes, verify them, and report the results.\n\n"
+                + plan
+            )
+            completion_mode = "implementation"
+        elif command == "/deny":
+            had_plan = bool((getattr(sess, "kickoff_plan", None) or "").strip())
+            sess.kickoff_plan = None
+            return self._local_reply(
+                sess,
+                command,
+                "Kickoff plan discarded." if had_plan else "No kickoff plan is awaiting approval.",
+                "denied" if had_plan else "nothing_to_deny",
+                on_event,
+            )
+        elif kickoff:
+            from ..agent.skills import expand_skill
+
+            topic = command.partition(" ")[2].strip() or "(use the conversation so far)"
+            skill = sess.skills.get("kickoff")
+            body = expand_skill(skill, topic, workspace=str(sess.ws.root)) if skill else topic
+            text = "Follow the kickoff protocol. Topic:\n" + topic + "\n\n" + body
+            completion_mode = "plan"
         _check_cancel(cancel)
         try:
             sess.refresh_runtime(announce=False)
@@ -128,6 +179,7 @@ class AgentService:
                 sess.max_tokens,
                 on_event=on_event,
             )
+            _emit_context(sess, on_event)
             messages = seed_messages(
                 str(sess.ws.root),
                 registry(kind="general", depth=0),
@@ -166,6 +218,25 @@ class AgentService:
             sess.persist()
             raise
         _finish_turn(sess, result, dur=time.time() - t0)
+        _emit_context(sess, on_event)
+        if kickoff:
+            plan = (getattr(result, "text", None) or "").strip()
+            if plan:
+                sess.kickoff_plan = plan
+                result.status = "awaiting_approval"
+                sess.persist()
+        return result
+
+    @staticmethod
+    def _local_reply(sess, user_text, text, status, on_event):
+        sess.history.append({"role": "user", "content": user_text})
+        sess.history.append({"role": "assistant", "content": text})
+        result = AgentResult(text, list(sess.history), 0, status=status)
+        if on_event:
+            on_event("text", text=text)
+            on_event("turn_end", status=status)
+        _finish_turn(sess, result)
+        _emit_context(sess, on_event)
         return result
 
     def resume(self, session, *, on_event, cancel=None) -> AgentResult | None:
@@ -200,4 +271,5 @@ class AgentService:
             permission_gate=self._permission_gate(on_event),
         )
         _finish_turn(sess, result, dur=time.time() - t0)
+        _emit_context(sess, on_event)
         return result

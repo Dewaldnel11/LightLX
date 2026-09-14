@@ -46,6 +46,85 @@ def total_ram_bytes():
         return int(24e9)
 
 
+def disk_free_bytes(path):
+    try:
+        return shutil.disk_usage(os.path.expanduser(path)).free
+    except OSError:
+        return 0
+
+
+def _api_or_default(api):
+    if api is not None:
+        return api
+    from huggingface_hub import HfApi
+    return HfApi()
+
+
+def search_models(query, *, api=None, limit=8):
+    """Search Hub for MLX-ready repos. MLX-community hits first, 4-bit first."""
+    api = _api_or_default(api)
+    text = (query or "").strip()
+    if not text:
+        return []
+    try:
+        models = api.list_models(search=text, limit=int(limit) * 3)
+    except Exception:
+        return []
+    rows = []
+    for m in models or []:
+        mid = getattr(m, "id", None) or getattr(m, "modelId", None)
+        if not mid or "/" not in mid:
+            continue
+        likes = int(getattr(m, "likes", 0) or 0)
+        rows.append((0 if str(mid).startswith("mlx-community/") else 1, -likes, mid))
+    rows.sort()
+    return [mid for _, _, mid in rows[: int(limit)]]
+
+
+def preflight(repo_id, *, api=None, ram_bytes=None, dest_root=None):
+    """Check size/fit for a repo without downloading. Raises HubError if unknown."""
+    api = _api_or_default(api)
+    ram_bytes = ram_bytes if ram_bytes is not None else total_ram_bytes()
+    rid = normalize_repo_id(repo_id or "")
+    if not rid:
+        raise HubError(f"not a Hugging Face id: {repo_id!r}  (expected org/name)")
+    try:
+        info = api.model_info(rid, files_metadata=True)
+    except Exception as e:
+        raise HubError(f"could not look up {rid}: {e}") from e
+    files = _siblings(info)
+    card = getattr(info, "card_data", None)
+    mlx_ids = _list_mlx_community(api, rid)
+    if is_gguf_only(files):
+        src = gguf_source_repo(rid, card)
+        return {
+            "repo_id": rid, "action": "gguf_source", "suggested": src,
+            "weight_bytes": weight_bytes(files), "fits_ram": False,
+            "reason": f"GGUF-only — would convert from source {src}",
+        }
+    size = weight_bytes(files)
+    try:
+        decision = resolve_download(rid, files, ram_bytes, mlx_ids=mlx_ids, card=card)
+    except HubError as e:
+        dest = dest_for(rid, dest_root or MODELS_DIR)
+        free = disk_free_bytes(dest_root or MODELS_DIR)
+        return {
+            "repo_id": rid, "action": "too_big", "weight_bytes": size,
+            "fits_ram": False, "disk_free": free,
+            "disk_ok": bool(size and free > size * 1.2),
+            "reason": str(e),
+        }
+    final_id = decision["repo_id"]
+    dest = dest_for(final_id, dest_root or MODELS_DIR)
+    free = disk_free_bytes(dest_root or MODELS_DIR)
+    return {
+        "repo_id": rid, "action": decision["action"], "suggested": final_id,
+        "weight_bytes": size, "fits_ram": decision["action"] == "use",
+        "disk_free": free, "disk_ok": bool(size and free > size * 1.2),
+        "reason": decision.get("reason"),
+    }
+
+
 def fits_budget(size_bytes, ram_bytes, ratio=FIT_RATIO):
     if not size_bytes or not ram_bytes or size_bytes < 0 or ram_bytes < 0:
         return False
@@ -480,8 +559,19 @@ def acquire(
     from huggingface_hub import snapshot_download
 
     partial = dest + ".partial"
-    if os.path.isdir(partial):
-        shutil.rmtree(partial, ignore_errors=True)
+    # Keep .partial in place so snapshot_download resumes instead of restarting.
+    os.makedirs(partial, exist_ok=True)
+    need = 0
+    try:
+        need = int((decision.get("size") if isinstance(decision, dict) else 0) or 0)
+    except (TypeError, ValueError):
+        need = 0
+    if need:
+        free = disk_free_bytes(dest_root)
+        if free and free < need * 1.2:
+            raise HubError(
+                f"{repo_id} needs ~{need / 1e9:.1f} GB disk but only {free / 1e9:.1f} GB free at {dest_root}."
+            )
     _emit(on_progress, "download", f"  downloading {repo_id} → {dest}", progress=progress)
     tqdm_class = _make_hub_tqdm(on_progress=on_progress, cancel=cancel)
     try:
@@ -495,8 +585,7 @@ def acquire(
     except Exception as e:
         from .inference.cancel import GenerationCancelled
         if isinstance(e, GenerationCancelled):
-            shutil.rmtree(partial, ignore_errors=True)
-            raise
+            raise  # keep .partial so a retry resumes
         shutil.rmtree(partial, ignore_errors=True)
         raise HubError(f"download failed: {e}") from e
 

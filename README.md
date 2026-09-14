@@ -19,9 +19,10 @@ fits on disk but not in memory — by streaming weights layer-by-layer.** Point 
 at a model directory and go.
 
 Three modes, auto-selected by size then architecture:
-- **Resident (fast)** — if the model **fits in RAM**, it's loaded fully onto the GPU
-  and runs at full speed, exactly like **LM Studio / Ollama**. No streaming. (Force
-  streaming instead from `/menu` → Force stream.)
+- **Resident (daily driver)** — if the model **fits in RAM**, it's loaded fully onto
+  the GPU and decoded with `mlx_lm.stream_generate` using the **publisher's
+  generation_config** (not LightLX house temps). Force streaming from `/menu` →
+  Force stream.
 - **Generic streaming** — any mlx-lm-supported model **too big for RAM**, now **dense
   *and* MoE**. Dense (Llama, Qwen, Mistral, Gemma, Phi) streams layer-by-layer; MoE
   (Mixtral, Qwen2/3-MoE, OLMoE, DeepSeek, …) streams only the routed **top-k experts
@@ -92,56 +93,50 @@ Just run `lightlx`. It's fully input-driven:
 
 ```
 $ lightlx
-Recent models
-  1  GLM-5.2                /Volumes/CP Drive/GLM-5.2
-  2  Qwen2.5-0.5B-Instruct  …/models/Qwen2.5-0.5B-Instruct
-Pick a number — or drag in / paste a model folder.  (q to quit)
-› 2
-
-  Qwen2.5-0.5B-Instruct · resident · 512 tokens max
-  message the model, or /menu for settings · /help · /exit
-
-resident  Qwen2.5-0.5B-Instruct ›  hello
-…
-```
-
-- **Startup remembers your models.** Pick a recent one by number, or drag/paste a
-  new folder. First run just asks for a folder.
-- **`/menu`** opens a settings panel — reasoning on/off, reply length, switch
-  model, fast mode (GLM), quit — all by typing a number. No commands to memorize.
-- **Slash shortcuts** if you prefer: `/think`, `/tokens N`, `/model`, `/fast`,
-  `/help`, `/exit`. `Ctrl-C` stops a reply.
-- **It remembers across sessions.** Recent models + your preferences (reasoning,
-  reply length) are saved to `~/.lightlx/state.json` on exit and restored next time.
-
-There are **no flags**. Everything is a numbered menu or a question.
-
----
-
-## Ollama, LM Studio, and the agent
-
-`lightlx` can talk to **any local OpenAI-compatible server** — Ollama, LM Studio,
-vLLM, llama.cpp — and run a full coding agent: files, shell, MCP, GitHub docs,
-subagents, a machine-wide **brain**, and a **plan → approve** kickoff.
-
-```
-$ lightlx
-
-Resume
-  1  LightLX                    qwen3.5-9b · 1h ago
+Recent
+  1  Qwen2.5-7B-Instruct-4bit  ~/.lightlx/models/mlx-community--Qwen2.5-7B-Instruct-4bit
 
 Connect
   2  Local MLX folder          stream or resident
-  3  Ollama                    not running
-  4  LM Studio                 qwen/qwen3.5-9b
-  5  Custom OpenAI URL         vLLM, llama.cpp, …
+  3  Download Hugging Face     curated 3B/7B/8B 4-bit, or paste org/name
 ```
 
-Pick a number. Local MLX then asks **Chat** or **Agent**. Ollama / LM Studio
-go straight to the agent (and ask which folder is the workspace). If a server
-isn't running, you get options: try another address, type a model name, or go back.
+- **Startup remembers MLX folders.** Pick a recent one, drag/paste a folder, or
+  paste `org/name` / a Hugging Face URL. Downloads that fit land in
+  `~/.lightlx/models/<org>--<name>`. GGUF-only Hub repos are converted from the
+  card's `base_model` (or refused with a llama.cpp message). Models whose
+  weights are ≥ ~65% of RAM are skipped, preferring an `mlx-community` 4-bit
+  (then 8-bit) sibling when one exists.
+- **`/menu`** opens a settings panel — reasoning on/off, reply length, sampler
+  temperature (`t`, only if you set it; otherwise the model's
+  `generation_config`), switch model, fast mode (GLM), quit.
+- **Slash shortcuts** if you prefer: `/think`, `/tokens N`, `/model`, `/fast`,
+  `/help`, `/exit`. `Ctrl-C` stops a reply.
+- **It remembers across sessions.** Recent models + your preferences (reasoning,
+  reply length) are saved to `~/.lightlx/state.json` with an atomic write (temp
+  file + `fsync` + replace) so a crash cannot leave a truncated file. Restored
+  next launch.
 
-On a local MLX chat session, `/agent` switches into the full agent.
+There are **no flags**. Everything is a numbered menu or a question.
+Ollama / LM Studio / a custom OpenAI URL are **not** in the default picker;
+set `LIGHTLX_REMOTE=1` if you still want them.
+
+---
+
+## The agent (resident MLX first)
+
+Pick a local MLX folder or a Hub download and you land in the agent. Casual talk
+stays a conversation; files, tools, MCP, and subagents run when the request
+needs them. Resident sessions use the model's chat-template tools
+(`apply_chat_template(..., tools=)`); streaming MLX falls back to text
+`<tool_call>` blocks. The streaming-only `/clear` chat path still has `/agent`
+if you ever enter it.
+
+The same agent also talks to **Ollama, LM Studio, or any OpenAI-compatible
+server** when `LIGHTLX_REMOTE=1`: files, shell, MCP, GitHub docs, subagents, a
+machine-wide **brain**, and a **plan → approve** kickoff. Those backends go
+straight to the agent. Workspace is the last-used folder or the current
+directory (`/workspace` to change).
 
 ### What the agent can do
 
@@ -162,12 +157,12 @@ On a local MLX chat session, `/agent` switches into the full agent.
 `task` types: `explore` (read-only research), `implement` (land a change),
 `general` (full tools). Subagents cannot nest.
 
-**One local GPU = one stream.** LM Studio (and MLX) **serialize** tool and
-`task` calls. Firing several `task`s in one turn on a single loaded model can
-drop the parent connection and leave you with no plan. Ollama / remote
-OpenAI-compat may run several in parallel. Prefer mapping the repo in this
-chat with `list_dir` / `glob` / `read_file`; if you use `task`, issue **one**,
-wait, then continue.
+**One local GPU = one stream.** Resident MLX and LM Studio **serialize** tool and
+`task` calls (one subagent after another, not same-turn parallel). Firing several
+`task`s in one turn on a single loaded model can drop the parent connection.
+Ollama / remote OpenAI-compat may run several in parallel. Prefer mapping the
+repo in this chat with `list_dir` / `glob` / `read_file`; if you use `task`,
+issue **one**, wait, then continue.
 
 **Kickoff (existing repo):** `/kickoff <goal>` maps this project (README, layout,
 how it runs/tests). Web search is only for unknown APIs. It **stops at a sourced
@@ -201,9 +196,12 @@ success. Questions and `/kickoff` are not forced to edit.
 › /approve
 ```
 
-The default prompt is a normal terminal `›` line (replies print above it). An
-experimental sticky footer (context meter on the last row) is **off** unless you
-set `LIGHTLX_STICKY_BAR=1`. Type `/` for the command list.
+Type `/` for the command palette (arrow keys + Tab to complete). A sticky footer
+with a context meter is **on** in a real terminal; set `LIGHTLX_STICKY_BAR=0` if
+your terminal profile paints over replies.
+
+While a `task` subagent is running, LightLX shows a pulsing bar and the
+subagent’s step count so you can see it is actually iterating.
 
 Docs aliases: `claude-code`, `codex`, `ollama`, `lmstudio`, `mcp`, `lightlx` —
 or pass any `owner/repo`. Example: *“read the Codex AGENTS.md and match that
@@ -234,8 +232,9 @@ handoff summary (or `/compact` anytime).
 
 Sessions auto-save to `~/.lightlx/sessions/`. Resume from the startup list or `/resume`.
 
-`/handoff` (or `/model`) switches Ollama ↔ LM Studio ↔ local MLX **without
-dropping the chat**. If the new window is smaller, it compacts first.
+`/handoff` (or `/model`) switches backends **without dropping the chat**. If the
+new window is smaller, it compacts first. `/model` on local MLX also offers a
+Hugging Face download.
 
 ### Instructions, skills, and memory
 
@@ -252,7 +251,7 @@ Same shape as Claude Code and Codex:
 
 `@path` imports work inside instruction files (like Claude). Skills follow the Agent Skills `SKILL.md` layout, including `!`command`` injection.
 
-Claude and Codex skills are used as-is: LightLX reads `~/.claude/skills`, `~/.codex/skills`, and this repo’s `.claude/` / `.codex/` folders. `/import` copies or symlinks them into `~/.lightlx/skills` (or `.lightlx/skills`). A skill with `context: fork` runs as a **subagent** (same as `task`). On LM Studio, do not fork several skills in one turn.
+Claude and Codex skills are used as-is: LightLX reads `~/.claude/skills`, `~/.codex/skills`, and this repo’s `.claude/` / `.codex/` folders. `/import` copies or symlinks them into `~/.lightlx/skills` (or `.lightlx/skills`). A skill with `context: fork` runs as a **subagent** (same as `task`). On resident MLX / LM Studio, do not fork several skills in one turn.
 
 `/init` writes a starter `LIGHTLX.md`. `/skills` lists skills. `/memory` shows project notes. `/brain` prints the machine-wide store (`/brain on|off`, `/brain search Q`, `/brain digest`). `/kickoff` researches; `/approve` / `/deny` gate implementation. Say “remember we use pnpm” and it writes memory.
 
@@ -270,12 +269,11 @@ GLM-5.2 only. Force-streaming (even when a model fits in RAM) is also in `/menu`
 ## Run any model
 
 Point LightLX at any mlx-lm-supported model directory — pick **Local MLX folder**
-and drag/paste the path, or choose a remembered one. It checks the size: if it
-**fits in RAM** it loads fully resident (fast, like LM Studio/Ollama); if it's
-**too big** it streams from disk.
+or **Download Hugging Face**. It checks the size: if it **fits in RAM** it loads
+fully resident; if it's **too big** it streams from disk.
 
-(Downloaded models can live anywhere; the repo keeps a `models/` folder for
-convenience.)
+Hub pulls go to `~/.lightlx/models/`. You can still keep models anywhere else
+and paste that folder.
 
 How it works: LightLX builds the model via mlx-lm (MLX is lazy, so instantiating a
 model far bigger than RAM costs ~nothing — the zero-params are never materialized),
@@ -328,10 +326,20 @@ layer** — there's no small per-prompt subset to exploit. Real speed comes from
 
 ## Status
 
-- ✅ **Resident mode**: models that fit in RAM load fully on the GPU and run fast (like LM Studio/Ollama) — auto-selected; ~80 tok/s on Qwen2.5-0.5B.
+- ✅ **Resident mode**: models that fit in RAM load fully on the GPU and decode
+  with `mlx_lm.stream_generate` plus the publisher's `generation_config` —
+  auto-selected; ~80 tok/s on Qwen2.5-0.5B. `/menu` → `t` overrides temperature
+  only if you set it.
+- ✅ **Hugging Face pull**: download + RAM gate (~65%) + convert into
+  `~/.lightlx/models`; GGUF-only Hub ids resolve `base_model` then convert.
+- ✅ **Default picker is MLX + Hub**; Ollama / LM Studio / custom need
+  `LIGHTLX_REMOTE=1`.
 - ✅ **Generic engine — dense**: streams any mlx-lm dense model (Llama/Qwen/Mistral/Gemma/Phi/…) too big for RAM — verified **bit-identical** to native mlx-lm on Qwen2.
 - ✅ **Generic engine — MoE scalpel**: streams uniform-MoE models (Mixtral/Qwen2-3-MoE/OLMoE/DeepSeek/…) loading only the routed top-k experts/token — verified **bit-identical** (Δ=0) to native mlx-lm on OLMoE → coherent text.
-- ✅ **Ollama / LM Studio / OpenAI-compat**: full local agent — files, shell, MCP, GitHub docs, subagents, brain, kickoff `/approve`/`/deny`. LM Studio serializes tools (one loaded model). Dropped/empty streams retry once, then a visible error.
+- ✅ **Agent**: resident MLX uses chat-template tools; streaming MLX uses text
+  tools. Files, shell, MCP, GitHub docs, serial subagents, brain, kickoff
+  `/approve`/`/deny`. Remote OpenAI-compat (Ollama / LM Studio) still works
+  behind `LIGHTLX_REMOTE=1`. Dropped/empty streams retry once, then a visible error.
 - ✅ **Conversation memory**: multi-turn history with context auto-trim, `/clear`, partial-reply capture on Ctrl-C — works in resident and streaming.
 - ✅ Runs full unquantized GLM-5.2 on a 24 GB Mac (streaming, MoE-native).
 - ✅ Streaming verified vs real shards; forward verified (finite logits, prefill
@@ -339,8 +347,10 @@ layer** — there's no small per-prompt subset to exploit. Real speed comes from
   numerically identical to the reference.
 - ✅ Interactive REPL: animated spinner + `layer N/78 · GB/s · ETA`, token
   counter, `/think`, `/fast`, `/clear`, Ctrl-C.
-- ⚠️ **v0 limits:** context ≤ 2048 (DSA sparse-attention indexer bypassed — exact
-  below `index_topk=2048`); greedy decoding only.
+- ⚠️ **v0 limits:** GLM-5.2 context ≤ 2048 (DSA sparse-attention indexer bypassed —
+  exact below `index_topk=2048`); **streaming** decode is still greedy. Resident
+  uses the model's sampler (`typical_p` from vendor files is recorded but mlx-lm
+  has no typical-p hook).
 - ✅ **Confirmed end-to-end (2026-06-21):** full unquantized GLM-5.2 (1.4 TB, 753B
   MoE) on a 24 GB M4 Pro generated the correct answer — `The capital of France is`
   → **`Paris`** — streaming active experts from an external SSD with **zero swap
@@ -349,24 +359,26 @@ layer** — there's no small per-prompt subset to exploit. Real speed comes from
 
 ## Roadmap
 
-- **Two-tier CLI** — small resident / Ollama model answers instantly; full GLM-5.2 on `/big`. The day-to-day usability win.
+- **Two-tier CLI** — small resident model answers instantly; full GLM-5.2 on `/big`. The day-to-day usability win.
 - **Long context** — implement the DSA lightning indexer + shared-indexer wiring
   for > 2048 tokens (MLA already keeps the KV cache tiny).
 - **Faster tier** — TB5 NVMe support; optional local 4-bit-expert quantizer.
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design notes: the architecture,
-the `pread` swap fix, the MoE scalpel, the measured optimization log, the
-performance physics, and the local agent (LM Studio single-slot, kickoff
-`/approve` / `/deny`, default prompt vs sticky bar).
+the `pread` swap fix, the MoE scalpel, resident sampling / Hub pull, the measured
+optimization log, and the local agent (single-slot GPU, kickoff `/approve` /
+`/deny`, sticky footer / slash palette, subagent progress).
 
 ## Requirements
 
 ```
-mlx >= 0.30 · mlx-lm >= 0.31.3 · transformers >= 5.0   (see requirements.txt)
+mlx >= 0.30 · mlx-lm >= 0.31.3 · transformers >= 5.0 · huggingface_hub
+(see requirements.txt)
 ```
 Apple Silicon, macOS. Any mlx-lm-supported model as safetensors with a
 `config.json` (single-file or sharded with `model.safetensors.index.json`),
-sitting on a disk large enough to hold it.
+sitting on a disk large enough to hold it. Hub downloads that still need
+conversion require `mlx-lm.convert`.
 
 ## License
 

@@ -97,6 +97,62 @@ class AgentServiceTests(unittest.TestCase):
             self.assertIn("hello", result.text)
             self.assertTrue(any(k in ("text", "model_start", "turn_end") for k in events))
 
+    def test_send_reports_context_window_and_reply_budget(self):
+        from lightlx.service.agent import AgentService
+
+        with tempfile.TemporaryDirectory() as d:
+            sess = self._session(d)
+            events = []
+
+            def on_event(kind, **kw):
+                if kind == "context.changed":
+                    events.append(kw)
+
+            AgentService(workspace=d, mode="auto").send(sess, "hello context", on_event=on_event)
+
+            self.assertTrue(events)
+            self.assertGreater(events[-1]["used"], 0)
+            self.assertEqual(events[-1]["window"], 8192)
+            self.assertGreater(events[-1]["replyBudget"], 0)
+            self.assertLessEqual(events[-1]["used"] + events[-1]["replyBudget"], 8192)
+
+    def test_kickoff_stores_plan_for_explicit_approval(self):
+        from lightlx.service.agent import AgentService
+
+        with tempfile.TemporaryDirectory() as d:
+            sess = self._session(d)
+            sess.provider.complete.return_value = types.SimpleNamespace(
+                content="# Plan\n1. Inspect the repository",
+                tool_calls=[],
+                finish="stop",
+            )
+            result = AgentService(workspace=d, mode="auto").send(
+                sess,
+                "/kickoff improve launch recovery",
+                on_event=lambda *args, **kwargs: None,
+            )
+
+            self.assertEqual(result.status, "awaiting_approval")
+            self.assertEqual(sess.kickoff_plan, "# Plan\n1. Inspect the repository")
+
+    def test_approve_runs_saved_kickoff_plan_as_implementation(self):
+        from lightlx.service.agent import AgentService
+
+        with tempfile.TemporaryDirectory() as d:
+            sess = self._session(d)
+            sess.kickoff_plan = "# Plan\n1. Fix recovery"
+            result = AgentService(workspace=d, mode="auto").send(
+                sess,
+                "/approve",
+                on_event=lambda *args, **kwargs: None,
+            )
+
+            self.assertEqual(result.status, "incomplete")
+            self.assertIsNone(sess.kickoff_plan)
+            user_messages = [m["content"] for m in sess.history if m.get("role") == "user"]
+            approved = next(message for message in user_messages if "# Plan\n1. Fix recovery" in message)
+            self.assertIn("Implement it now", approved)
+
     def test_ask_permission_denied_without_callback(self):
         """Confirm decisions must not block forever — no callback ⇒ deny."""
         from lightlx.service.agent import AgentService

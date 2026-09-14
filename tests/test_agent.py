@@ -319,6 +319,16 @@ class ToolsTests(unittest.TestCase):
         listing = self.tools.list_dir(".")
         self.assertIn("src/", listing)
 
+    def test_bash_reports_workspace_changes_only_for_mutations(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as d:
+            root = Path(d)
+            os.system(f"git -c init.templateDir= -C {root} init -q")
+            tools = BuiltinTools(Workspace(root))
+            read_only = tools.bash("git status --short")
+            self.assertNotIn("[lightlx:workspace-changed]", read_only)
+            changed = tools.bash("touch generated.txt")
+            self.assertIn("[lightlx:workspace-changed]", changed)
+
     def test_edit_not_unique(self):
         (self.root / "dup.txt").write_text("aa\naa\n")
         out = self.tools.edit_file("dup.txt", "aa", "bb")
@@ -360,6 +370,54 @@ class ToolsTests(unittest.TestCase):
         out = _run_one(spec, {})
         self.assertIn("missing required argument", out)
         self.assertIn("path", out)
+
+    def test_handler_type_error_is_not_retried(self):
+        from lightlx.agent.loop import _run_one
+        calls = []
+
+        def handler(path):
+            calls.append(path)
+            raise TypeError("handler failed internally")
+
+        spec = ToolSpec(
+            "read_file",
+            "Read",
+            {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+            handler,
+        )
+        out = _run_one(spec, {"path": "a.py"})
+        self.assertEqual(calls, ["a.py"])
+        self.assertIn("handler failed internally", out)
+
+    def test_required_false_value_is_not_missing(self):
+        from lightlx.agent.loop import _run_one
+        spec = ToolSpec(
+            "toggle",
+            "Toggle",
+            {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+            },
+            lambda enabled: f"enabled={enabled}",
+        )
+        self.assertEqual(_run_one(spec, {"enabled": False}), "enabled=False")
+
+    def test_open_ended_schema_keeps_arguments(self):
+        from lightlx.agent.loop import _run_one
+        seen = {}
+        spec = ToolSpec(
+            "mcp_tool",
+            "Open schema",
+            {"type": "object", "additionalProperties": True},
+            lambda **kwargs: seen.update(kwargs) or "ok",
+        )
+        self.assertEqual(_run_one(spec, {"custom": 42}), "ok")
+        self.assertEqual(seen, {"custom": 42})
 
 
 class PromptTests(unittest.TestCase):
@@ -571,6 +629,117 @@ class SessionStoreTests(unittest.TestCase):
             sessions.SESS_DIR = old
             tmp.cleanup()
 
+    def test_failed_save_does_not_corrupt_existing_session(self):
+        from unittest.mock import patch
+        from lightlx.agent import sessions
+        old = sessions.SESS_DIR
+        tmp = tempfile.TemporaryDirectory()
+        sessions.SESS_DIR = tmp.name
+        try:
+            sid = sessions.save_session({
+                "id": "stable",
+                "workspace": "/tmp/proj",
+                "history": [{"role": "user", "content": "original"}],
+            })
+
+            def partial_then_fail(obj, fp, **kwargs):
+                fp.write('{"broken":')
+                raise OSError("disk full")
+
+            with patch.object(sessions.json, "dump", side_effect=partial_then_fail):
+                with self.assertRaises(OSError):
+                    sessions.save_session({
+                        "id": sid,
+                        "workspace": "/tmp/proj",
+                        "history": [{"role": "user", "content": "replacement"}],
+                    })
+            self.assertEqual(
+                sessions.load_session(sid)["history"][0]["content"],
+                "original",
+            )
+        finally:
+            sessions.SESS_DIR = old
+            tmp.cleanup()
+
+    def test_concurrent_saves_leave_one_valid_session(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+        from lightlx.agent import sessions
+        old = sessions.SESS_DIR
+        tmp = tempfile.TemporaryDirectory()
+        sessions.SESS_DIR = tmp.name
+        original_list = sessions.list_sessions
+        barrier = Barrier(2)
+
+        def synchronized_list(*args, **kwargs):
+            rows = original_list(*args, **kwargs)
+            try:
+                barrier.wait(timeout=0.2)
+            except Exception:
+                pass
+            return rows
+
+        def save(i):
+            return sessions.save_session({
+                "id": f"session-{i}",
+                "workspace": "/tmp/same-project",
+                "history": [{"role": "user", "content": str(i)}],
+            })
+
+        try:
+            with patch.object(sessions, "list_sessions", side_effect=synchronized_list):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    list(pool.map(save, range(2)))
+            rows = original_list(10)
+            self.assertEqual(len(rows), 1)
+            self.assertIn(rows[0]["history"][0]["content"], {"0", "1"})
+        finally:
+            sessions.SESS_DIR = old
+            tmp.cleanup()
+
+    def test_cross_process_saves_leave_one_valid_session(self):
+        import multiprocessing
+        from unittest.mock import patch
+        from lightlx.agent import sessions
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork unavailable")
+        old = sessions.SESS_DIR
+        tmp = tempfile.TemporaryDirectory()
+        sessions.SESS_DIR = tmp.name
+        ctx = multiprocessing.get_context("fork")
+        barrier = ctx.Barrier(2)
+        original_list = sessions.list_sessions
+
+        def synchronized_list(*args, **kwargs):
+            rows = original_list(*args, **kwargs)
+            try:
+                barrier.wait(timeout=0.3)
+            except Exception:
+                pass
+            return rows
+
+        def save(i):
+            sessions.save_session({
+                "id": f"process-{i}",
+                "workspace": "/tmp/cross-process-project",
+                "history": [{"role": "user", "content": str(i)}],
+            })
+
+        try:
+            with patch.object(sessions, "list_sessions", side_effect=synchronized_list):
+                procs = [ctx.Process(target=save, args=(i,)) for i in range(2)]
+                for proc in procs:
+                    proc.start()
+                for proc in procs:
+                    proc.join(3)
+                    self.assertEqual(proc.exitcode, 0)
+            rows = original_list(10)
+            self.assertEqual(len(rows), 1)
+        finally:
+            sessions.SESS_DIR = old
+            tmp.cleanup()
+
 
 class LoadedModelTests(unittest.TestCase):
     def test_split_lmstudio_models(self):
@@ -754,6 +923,52 @@ class CompatLoopTests(unittest.TestCase):
         self.assertEqual(outs, ["ok"])
         self.assertEqual(seen["command"], "ls")
 
+    def test_mutating_tools_are_serialized(self):
+        from lightlx.agent.loop import execute_tools
+        from lightlx.agent.types import ToolCall, ToolSpec
+        import threading
+        import time
+
+        active = 0
+        overlapped = []
+        lock = threading.Lock()
+
+        def edit_file(path, old_string, new_string):
+            nonlocal active
+            with lock:
+                active += 1
+                overlapped.append(active > 1)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            return path
+
+        spec = ToolSpec(
+            "edit_file",
+            "Edit",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+            edit_file,
+        )
+        calls = [
+            ToolCall(f"c{i}", "edit_file", {
+                "path": "same.py", "old_string": str(i), "new_string": str(i + 1),
+            })
+            for i in range(2)
+        ]
+        self.assertEqual(
+            execute_tools(calls, {"edit_file": spec}, parallel=True),
+            ["same.py", "same.py"],
+        )
+        self.assertEqual(overlapped, [False, False])
+
     def test_git_snapshot(self):
         from lightlx.agent.loop import _git_snapshot
         tmp = tempfile.TemporaryDirectory()
@@ -786,6 +1001,46 @@ class CompatLoopTests(unittest.TestCase):
             native_tools=False, max_iters=2,
         )
         self.assertEqual(result.status, "empty")
+
+    def test_false_required_argument_executes(self):
+        from lightlx.agent.loop import run_agent
+        from lightlx.agent.types import Completion, ToolCall, ToolSpec
+        seen = []
+
+        class Fake:
+            parallel_safe = True
+
+            def __init__(self):
+                self.n = 0
+
+            def complete(self, messages, **kwargs):
+                self.n += 1
+                if self.n == 1:
+                    return Completion(
+                        "",
+                        [ToolCall("c1", "toggle", {"enabled": False})],
+                        "tool_calls",
+                    )
+                return Completion("done", [], "stop")
+
+        spec = ToolSpec(
+            "toggle",
+            "Toggle",
+            {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+            },
+            lambda enabled: seen.append(enabled) or "ok",
+        )
+        result = run_agent(
+            Fake(),
+            [{"role": "user", "content": "turn it off"}],
+            {"toggle": spec},
+            max_iters=3,
+        )
+        self.assertEqual(result.status, "done")
+        self.assertEqual(seen, [False])
 
     def test_empty_then_plan(self):
         from lightlx.agent.loop import run_agent
@@ -923,6 +1178,39 @@ class CompletionLoopTests(unittest.TestCase):
         self.assertEqual(result.status, "incomplete")
         self.assertEqual(fake.n, 8)
 
+    def test_only_workspace_changing_bash_counts_as_implementation(self):
+        from lightlx.agent.loop import completion_check_required
+        from lightlx.agent.types import ToolCall
+        call = ToolCall("b1", "bash", {"command": "python generate.py"})
+        base = [
+            {"role": "user", "content": "implement generated files"},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+        ]
+        unchanged = base + [{
+            "role": "tool",
+            "tool_call_id": "b1",
+            "name": "bash",
+            "content": "tests passed",
+        }]
+        changed = base + [{
+            "role": "tool",
+            "tool_call_id": "b1",
+            "name": "bash",
+            "content": "generated\n[lightlx:workspace-changed]",
+        }]
+        self.assertIsNotNone(completion_check_required(
+            unchanged,
+            "implement generated files",
+            "Implemented the requested files.",
+            implementation_mode=True,
+        ))
+        self.assertIsNone(completion_check_required(
+            changed,
+            "implement generated files",
+            "Implemented the requested files.",
+            implementation_mode=True,
+        ))
+
     def test_qa_not_forced(self):
         from lightlx.agent.loop import run_agent
         from lightlx.agent.types import Completion
@@ -976,6 +1264,42 @@ class CompletionLoopTests(unittest.TestCase):
 
 
 class SessionPersistTests(unittest.TestCase):
+    def test_record_and_apply_restore_kickoff_plan(self):
+        from lightlx.agent.repl import apply_record
+        from lightlx.agent.sessions import record_from
+
+        with tempfile.TemporaryDirectory() as workspace:
+            source = type(
+                "Session",
+                (),
+                {
+                    "session_id": "s-plan",
+                    "history": [],
+                    "pending": None,
+                    "kickoff_plan": "# Plan\n1. Finish the app",
+                    "ws": type("W", (), {"root": workspace})(),
+                    "provider": type("P", (), {"label": "fake", "kind": "fake", "context_length": 8192})(),
+                    "max_tokens": 1024,
+                },
+            )()
+            record = record_from(source)
+            target = type(
+                "Target",
+                (),
+                {
+                    "history": [],
+                    "pending": None,
+                    "kickoff_plan": None,
+                    "session_id": None,
+                    "ws": type("W", (), {"root": workspace})(),
+                },
+            )()
+
+            apply_record(target, record)
+
+            self.assertEqual(record["kickoff_plan"], "# Plan\n1. Finish the app")
+            self.assertEqual(target.kickoff_plan, "# Plan\n1. Finish the app")
+
     def test_record_from_keeps_task_reports(self):
         from lightlx.agent.sessions import record_from
         from lightlx.agent.types import ToolCall
@@ -1079,19 +1403,23 @@ class ChatBarTests(unittest.TestCase):
         self.assertTrue(submit)
         self.assertEqual(buf, "/help")
 
-    def test_sticky_bar_is_opt_in(self):
+    def test_sticky_bar_can_be_disabled(self):
         from lightlx.agent.ui import ChatBar
-        old = os.environ.pop("LIGHTLX_STICKY_BAR", None)
+        old = os.environ.get("LIGHTLX_STICKY_BAR")
         try:
+            os.environ["LIGHTLX_STICKY_BAR"] = "0"
             self.assertFalse(ChatBar().enabled)
         finally:
-            if old is not None:
+            if old is None:
+                os.environ.pop("LIGHTLX_STICKY_BAR", None)
+            else:
                 os.environ["LIGHTLX_STICKY_BAR"] = old
 
     def test_slash_filter(self):
         from lightlx.agent.ui import SLASH_COMMANDS, filter_slash, slash_catalog
         all_open = filter_slash(SLASH_COMMANDS, "/")
         self.assertTrue(all_open)
+        self.assertGreaterEqual(len(all_open), len(SLASH_COMMANDS))
         self.assertTrue(any(c == "/kickoff" for c, _ in SLASH_COMMANDS))
         hits = filter_slash(SLASH_COMMANDS, "/br")
         self.assertEqual(hits[0][0], "/brain")
@@ -1107,6 +1435,122 @@ class ChatBarTests(unittest.TestCase):
 
         cat = slash_catalog(Sess())
         self.assertTrue(any(c == "/code-review" for c, _ in cat))
+
+    def test_winch_defers_paint(self):
+        from lightlx.agent.ui import ChatBar
+        bar = ChatBar()
+        painted = []
+        bar.paint = lambda: painted.append(1)
+        bar._on = True
+        bar._winch(None, None)
+        self.assertTrue(bar._winch_pending)
+        self.assertEqual(painted, [])
+
+
+class ReplSurvivalTests(unittest.TestCase):
+    def test_text_only_turns_do_not_disable_native_tools(self):
+        from unittest.mock import MagicMock, patch
+        from lightlx.agent.repl import _finish_turn
+
+        sess = type("Sess", (), {
+            "native_tools": True,
+            "pending": None,
+            "history": [],
+            "last_turn": None,
+            "persist": MagicMock(),
+            "ws": type("WS", (), {"root": "/tmp"})(),
+        })()
+        result = type("Result", (), {
+            "messages": [{"role": "assistant", "content": "plain answer"}],
+            "steps": 1,
+            "status": "done",
+        })()
+        with patch("builtins.print"):
+            _finish_turn(sess, result)
+            _finish_turn(sess, result)
+        self.assertTrue(sess.native_tools)
+
+    def test_zero_temperature_is_preserved(self):
+        from lightlx.agent.repl import AgentSession
+
+        class Provider:
+            kind = "mlx"
+            label = "stub"
+            context_length = 8192
+
+        with tempfile.TemporaryDirectory() as d:
+            sess = AgentSession(Provider(), d, {"temperature": 0})
+            try:
+                self.assertEqual(sess.temperature, 0)
+            finally:
+                sess.close()
+
+    def test_sampler_change_flushes_preferences_immediately(self):
+        from unittest.mock import MagicMock, patch
+        from lightlx.agent.repl import AgentSession, _set_agent_sampler
+
+        class Provider:
+            kind = "mlx"
+            label = "stub"
+            context_length = 2048
+
+        saved = MagicMock()
+        with tempfile.TemporaryDirectory() as d:
+            sess = AgentSession(
+                Provider(),
+                d,
+                {},
+                on_prefs_change=saved,
+            )
+            try:
+                with patch("builtins.input", return_value="0.3"), \
+                     patch("builtins.print"):
+                    _set_agent_sampler(sess)
+                self.assertEqual(sess.prefs["sampler"]["temperature"], 0.3)
+                saved.assert_called_once()
+            finally:
+                sess.close()
+
+    def test_task_help_matches_serial_policy(self):
+        from unittest.mock import patch
+        from lightlx.agent.repl import AgentSession, agent_repl
+
+        class Provider:
+            kind = "mlx"
+            label = "stub"
+            context_length = 8192
+
+        output = []
+        with tempfile.TemporaryDirectory() as d:
+            sess = AgentSession(Provider(), d, {})
+            with patch.dict(os.environ, {"LIGHTLX_STICKY_BAR": "0"}), \
+                 patch("builtins.input", side_effect=["/task", "/exit"]), \
+                 patch("builtins.print", side_effect=lambda *a, **k: output.append(" ".join(map(str, a)))):
+                agent_repl(sess)
+        text = "\n".join(output).lower()
+        self.assertIn("one at a time", text)
+        self.assertNotIn("several in one turn run in parallel", text)
+
+    def test_agent_repl_stays_up_when_generate_raises(self):
+        from unittest.mock import patch
+        from lightlx.agent.repl import AgentSession, agent_repl
+
+        class Boom:
+            kind = "mlx"
+            label = "stub"
+            context_length = 2048
+            parallel_safe = True
+
+            def complete(self, *a, **k):
+                raise RuntimeError("generation exploded")
+
+        with tempfile.TemporaryDirectory() as d:
+            sess = AgentSession(Boom(), d, {}, native_tools=True)
+            with patch.dict(os.environ, {"LIGHTLX_STICKY_BAR": "0"}), \
+                 patch("builtins.input", side_effect=["audit the repo", "/exit"]), \
+                 patch("builtins.print"):
+                result = agent_repl(sess)
+        self.assertIsNone(result)
 
 
 class BrainTests(unittest.TestCase):
@@ -1268,6 +1712,36 @@ class ResumePickerTests(unittest.TestCase):
         self.assertIs(rec, rows[0])
 
 
+class WorkspaceForTests(unittest.TestCase):
+    def test_prefers_carry_then_prefs_then_cwd(self):
+        from unittest.mock import patch
+        from lightlx.cli import _workspace_for
+
+        with tempfile.TemporaryDirectory() as carried, tempfile.TemporaryDirectory() as saved:
+            state = {"prefs": {"workspace": saved}}
+            got = _workspace_for(state, {"workspace": carried})
+            self.assertEqual(got, os.path.abspath(carried))
+            self.assertEqual(state["prefs"]["workspace"], os.path.abspath(carried))
+
+            class Sess:
+                class ws:
+                    root = saved
+            got = _workspace_for({"prefs": {}}, Sess())
+            self.assertEqual(got, os.path.abspath(saved))
+
+            cwd_state = {"prefs": {}}
+            with patch("builtins.input", side_effect=AssertionError("must not prompt")):
+                got = _workspace_for(cwd_state, None)
+            self.assertEqual(got, os.getcwd())
+            self.assertEqual(cwd_state["prefs"]["workspace"], os.getcwd())
+
+    def test_ask_mlx_mode_removed(self):
+        from lightlx import cli
+        self.assertFalse(hasattr(cli, "_ask_mlx_mode"))
+        self.assertNotIn("Use this model as", cli.HELP)
+        self.assertNotIn("just talk", cli.HELP)
+
+
 class MlxHandoffTests(unittest.TestCase):
     def test_run_agent_copies_chat_history_and_label(self):
         from unittest.mock import patch
@@ -1380,6 +1854,28 @@ class MCPStderrTests(unittest.TestCase):
             tmp.cleanup()
 
 
+class StateTests(unittest.TestCase):
+    def test_save_state_atomic(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import lightlx.state as st
+        old_dir, old_file = st.STATE_DIR, st.STATE_FILE
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            st.STATE_DIR = tmp.name
+            st.STATE_FILE = str(Path(tmp.name) / "state.json")
+            payload = {"recent_models": ["/tmp/m"], "recent_sources": [], "prefs": {"think": True}}
+            st.save_state(payload)
+            on_disk = json.loads(Path(st.STATE_FILE).read_text())
+            self.assertEqual(on_disk["recent_models"], ["/tmp/m"])
+            self.assertTrue(on_disk["prefs"]["think"])
+            leftovers = [p for p in Path(tmp.name).iterdir() if p.suffix == ".tmp"]
+            self.assertEqual(leftovers, [])
+        finally:
+            st.STATE_DIR, st.STATE_FILE = old_dir, old_file
+            tmp.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()
-

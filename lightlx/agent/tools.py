@@ -14,6 +14,7 @@ from .types import ToolSpec
 MAX_READ = 200_000
 MAX_LINES = 2000
 MAX_TOOL_OUT = 80_000
+WORKSPACE_CHANGED_MARKER = "[lightlx:workspace-changed]"
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mlx", ".cache"}
 
 
@@ -235,9 +236,8 @@ class BuiltinTools:
         if include_task and self.launch_task:
             out.append(self._spec(
                 "task",
-                "Launch a subagent for a big or long-horizon job. On LM Studio / a single local "
-                "GPU, issue ONE task at a time — parallel task calls drop the parent stream. "
-                "On backends that allow it, several task calls in the SAME turn run in parallel. "
+                "Launch a subagent for a big or long-horizon job. Run subagents one at a time; "
+                "same-turn parallel task calls are not supported. "
                 "explore = read-only research; implement = can edit files; general = full tools. "
                 "Subagents cannot spawn further subagents. Tell them exactly what to return.",
                 {
@@ -384,6 +384,7 @@ class BuiltinTools:
         cwd = self.ws.resolve(workdir) if workdir else self.ws.root
         if not cwd.is_dir():
             return f"error: workdir is not a directory: {cwd}"
+        before = self._git_worktree_state(cwd)
         try:
             r = subprocess.run(
                 command, shell=True, cwd=str(cwd), capture_output=True, text=True,
@@ -393,7 +394,36 @@ class BuiltinTools:
             return f"error: timed out after {timeout}s"
         out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
         tail = f"\nexit {r.returncode}" if r.returncode else ""
-        return _clip((out.strip() + tail) or f"(no output) exit {r.returncode}")
+        changed = (
+            r.returncode == 0
+            and before is not None
+            and self._git_worktree_state(cwd) != before
+        )
+        marker = f"\n{WORKSPACE_CHANGED_MARKER}" if changed else ""
+        result = _clip((out.strip() + tail) or f"(no output) exit {r.returncode}")
+        return result + marker
+
+    @staticmethod
+    def _git_worktree_state(cwd):
+        try:
+            chunks = []
+            for args in (
+                ["status", "--porcelain=v1", "-z"],
+                ["diff", "--binary", "--no-ext-diff"],
+                ["diff", "--binary", "--cached", "--no-ext-diff"],
+            ):
+                result = subprocess.run(
+                    ["git", *args],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    timeout=5,
+                )
+                if result.returncode:
+                    return None
+                chunks.append(result.stdout)
+            return tuple(chunks)
+        except Exception:
+            return None
 
     def fetch_url(self, url, max_chars=20000):
         parsed = urlparse(url)

@@ -63,6 +63,16 @@ class WorkerDispatchTests(unittest.TestCase):
         self.assertEqual(ready["params"]["protocolVersion"], protocol.PROTOCOL_VERSION)
         result = next(m for m in out if m.get("id") == 1)
         self.assertTrue(result["result"].get("ok"))
+        self.assertIn("readiness", result["result"])
+        readiness = result["result"]["readiness"]
+        self.assertIn("architecture", readiness)
+        self.assertGreater(readiness["memoryBytes"], 0)
+        self.assertGreater(readiness["diskAvailableBytes"], 0)
+        self.assertEqual(
+            set(readiness["modules"]),
+            {"huggingface_hub", "mlx", "mlx_lm", "numpy", "tokenizers", "transformers"},
+        )
+        self.assertTrue(all(isinstance(value, bool) for value in readiness["modules"].values()))
 
     def test_state_get_returns_state(self):
         from lightlx.state import save_state
@@ -80,6 +90,25 @@ class WorkerDispatchTests(unittest.TestCase):
         result = next(m for m in out if m.get("id") == 2)["result"]
         self.assertEqual(result["recent_models"], ["m1"])
         self.assertEqual(result["prefs"]["workspace"], "/tmp/ws")
+
+    def test_bootstrap_offers_legacy_migration_and_runs_only_on_command(self):
+        from lightlx.worker import protocol
+
+        with tempfile.TemporaryDirectory() as legacy_root:
+            legacy = Path(legacy_root) / ".lightlx"
+            legacy.mkdir()
+            (legacy / "state.json").write_text(json.dumps({"prefs": {"workspace": "/legacy"}}), encoding="utf-8")
+            w, out = self._worker(migration_source=str(legacy))
+            w.handle(_rpc(protocol.CMD_APP_BOOTSTRAP, id=201))
+            offered = next(m for m in out if m.get("id") == 201)["result"]["migration"]
+            self.assertEqual(offered["status"], "available")
+            self.assertFalse((Path(self.tmp) / "migration.json").exists())
+
+            out.clear()
+            w.handle(_rpc(protocol.CMD_STATE_MIGRATE, id=202))
+            migrated = next(m for m in out if m.get("id") == 202)["result"]["migration"]
+            self.assertEqual(migrated["status"], "migrated")
+            self.assertTrue((Path(self.tmp) / "migration.json").exists())
 
     def test_sessions_list_and_open(self):
         from lightlx.worker import protocol
@@ -116,6 +145,280 @@ class WorkerDispatchTests(unittest.TestCase):
         kinds = {r["kind"] for r in result["models"]}
         self.assertIn("mlx", kinds)
         self.assertIn("huggingface", kinds)
+
+    def test_workbench_catalog_shows_remote_connections_by_default(self):
+        from lightlx.worker import protocol
+
+        w, out = self._worker()
+        w.handle(_rpc(protocol.CMD_MODELS_LIST, id=20))
+        kinds = {row["kind"] for row in next(m for m in out if m.get("id") == 20)["result"]["models"]}
+        self.assertTrue({"ollama", "lmstudio", "openai"}.issubset(kinds))
+
+    def test_extended_catalog_and_control_methods(self):
+        from lightlx.worker import protocol
+
+        w, out = self._worker()
+        w.handle(_rpc(protocol.CMD_MODELS_PROBE, id=21, params={"kind": "mlx"}))
+        self.assertEqual(next(m for m in out if m.get("id") == 21)["result"]["kind"], "mlx")
+        w.handle(_rpc(protocol.CMD_PERMISSION_RESOLVE, id=22, params={"permissionID": "p1", "decision": "allow"}))
+        self.assertEqual(next(m for m in out if m.get("id") == 22)["result"]["decision"], "allow")
+        w.handle(_rpc(protocol.CMD_SETTINGS_UPDATE, id=23, params={"settings": {"max_tokens": 99}}))
+        self.assertEqual(next(m for m in out if m.get("id") == 23)["result"]["prefs"]["max_tokens"], 99)
+
+    def test_local_model_probe_returns_preflight_details(self):
+        from lightlx.worker import protocol
+
+        model_dir = Path(self.tmp) / "demo-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen2",
+                    "max_position_embeddings": 32768,
+                    "quantization": {"bits": 4},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (model_dir / "model.safetensors").write_bytes(b"weights")
+
+        w, out = self._worker()
+        w.handle(
+            _rpc(
+                protocol.CMD_MODELS_PROBE,
+                id=26,
+                params={"kind": "mlx", "path": str(model_dir)},
+            )
+        )
+
+        detail = next(m for m in out if m.get("id") == 26)["result"]
+        self.assertTrue(detail["ok"])
+        self.assertEqual(detail["architecture"], "qwen2")
+        self.assertEqual(detail["contextLength"], 32768)
+        self.assertEqual(detail["quantization"], "4-bit")
+        self.assertEqual(detail["weightBytes"], 7)
+        self.assertEqual(detail["mode"], "resident")
+
+    def test_local_model_probe_reports_incompatible_folder(self):
+        from lightlx.worker import protocol
+
+        w, out = self._worker()
+        w.handle(
+            _rpc(
+                protocol.CMD_MODELS_PROBE,
+                id=27,
+                params={"kind": "mlx", "path": self.tmp},
+            )
+        )
+
+        detail = next(m for m in out if m.get("id") == 27)["result"]
+        self.assertFalse(detail["ok"])
+        self.assertEqual(detail["status"], "incompatible")
+
+    def test_model_library_move_preserves_models_and_updates_recents(self):
+        from lightlx.state import load_state, save_state
+
+        source = Path(self.tmp) / "models"
+        model = source / "demo-model"
+        model.mkdir(parents=True)
+        (model / "config.json").write_text("{}", encoding="utf-8")
+        (model / "model.safetensors").write_bytes(b"weights")
+        save_state(
+            {
+                "recent_models": [str(model)],
+                "recent_sources": [],
+                "prefs": {},
+            }
+        )
+        destination = Path(self.tmp) / "external-models"
+
+        w, out = self._worker()
+        w.handle(
+            _rpc(
+                "models.library.move",
+                id=28,
+                params={"path": str(destination)},
+            )
+        )
+
+        result = next(m for m in out if m.get("id") == 28)["result"]
+        moved = destination / "demo-model"
+        self.assertTrue(result["ok"])
+        self.assertTrue((moved / "model.safetensors").exists())
+        self.assertFalse(model.exists())
+        state = load_state()
+        self.assertEqual(state["prefs"]["model_library_path"], str(destination.resolve()))
+        self.assertEqual(state["recent_models"], [str(moved.resolve())])
+
+    def test_model_activation_rejects_incompatible_directory(self):
+        from lightlx.worker import protocol
+
+        w, out = self._worker()
+        w.handle(_rpc(protocol.CMD_MODELS_ACTIVATE, id=24, params={"path": self.tmp}))
+        error = next(m for m in out if m.get("id") == 24)
+        self.assertEqual(error["error"]["code"], -32010)
+
+    def test_remote_activation_persists_active_source(self):
+        from lightlx.worker import protocol
+        from lightlx.state import load_state
+
+        w, out = self._worker()
+        w.handle(_rpc(protocol.CMD_MODELS_ACTIVATE, id=27, params={"path": "demo", "kind": "openai", "endpoint": "http://localhost:8000", "api_key": "secret"}))
+        result = next(m for m in out if m.get("id") == 27)["result"]
+        self.assertEqual(result["model"]["kind"], "openai")
+        state = load_state()
+        self.assertEqual(state["prefs"]["active_model"]["endpoint"], "http://localhost:8000")
+        self.assertNotIn("api_key", state["prefs"]["active_model"])
+        self.assertEqual(state["recent_sources"][0]["kind"], "openai")
+
+    def test_activation_loads_and_verifies_before_becoming_active(self):
+        from lightlx.worker import protocol
+
+        provider = object()
+        loaded = []
+
+        def loader(connection):
+            loaded.append(dict(connection))
+            return provider, True
+
+        w, out = self._worker(model_loader=loader)
+        w.handle(
+            _rpc(
+                protocol.CMD_MODELS_ACTIVATE,
+                id=271,
+                params={"path": "demo", "kind": "openai", "endpoint": "http://localhost:8000"},
+            )
+        )
+
+        result = next(m for m in out if m.get("id") == 271)["result"]
+        statuses = [
+            m["params"]["status"]
+            for m in out
+            if m.get("method") == f"notifications/{protocol.EVENT_MODEL_STATUS}"
+        ]
+        self.assertEqual(statuses, ["validating", "loading", "ready"])
+        self.assertEqual(loaded[0]["path"], "demo")
+        self.assertIs(w._loaded_provider, provider)
+        self.assertEqual(result["model"]["status"], "ready")
+
+    def test_failed_model_switch_keeps_previous_usable_connection(self):
+        from lightlx.state import load_state
+        from lightlx.worker import protocol
+
+        previous_provider = object()
+
+        def loader(connection):
+            if connection["path"] == "broken":
+                raise RuntimeError("load failed")
+            return previous_provider, True
+
+        w, out = self._worker(model_loader=loader)
+        w.handle(
+            _rpc(
+                protocol.CMD_MODELS_ACTIVATE,
+                id=272,
+                params={"path": "working", "kind": "openai", "endpoint": "http://localhost:8000"},
+            )
+        )
+        out.clear()
+
+        w.handle(
+            _rpc(
+                protocol.CMD_MODELS_ACTIVATE,
+                id=273,
+                params={"path": "broken", "kind": "openai", "endpoint": "http://localhost:8000"},
+            )
+        )
+
+        error = next(m for m in out if m.get("id") == 273)
+        self.assertEqual(error["error"]["code"], -32011)
+        self.assertEqual(w._active_model["path"], "working")
+        self.assertIs(w._loaded_provider, previous_provider)
+        self.assertEqual(load_state()["prefs"]["active_model"]["path"], "working")
+
+    def test_unload_clears_persisted_active_source(self):
+        from lightlx.worker import protocol
+        from lightlx.state import load_state
+
+        w, out = self._worker()
+        w.handle(_rpc(protocol.CMD_MODELS_ACTIVATE, id=28, params={"path": "demo", "kind": "openai", "endpoint": "http://localhost:8000"}))
+        w.handle(_rpc(protocol.CMD_MODELS_UNLOAD, id=29))
+        self.assertTrue(next(m for m in out if m.get("id") == 29)["result"]["ok"])
+        self.assertNotIn("active_model", load_state()["prefs"])
+
+    def test_production_remote_activation_builds_real_agent_session(self):
+        from unittest.mock import patch
+        from lightlx.worker.dispatch import Worker
+
+        w, _ = self._worker()
+        w._active_model = {"kind": "openai", "path": "demo-model", "endpoint": "http://127.0.0.1:9"}
+        with patch("lightlx.agent.repl.refresh_remote_provider", return_value=None):
+            session = w._build_session({"workspace": self.tmp})
+        self.assertEqual(session.provider.model, "demo-model")
+        self.assertEqual(str(session.ws.root), str(Path(self.tmp).resolve()))
+
+    def test_switching_conversation_ids_rehydrates_distinct_agent_sessions(self):
+        from lightlx.worker.dispatch import Worker
+
+        provider = MagicMock()
+        provider.label = "fake"
+        provider.kind = "fake"
+        provider.context_length = 8192
+        w = Worker(
+            write=lambda message: None,
+            state_dir=self.tmp,
+            model_loader=lambda connection: (provider, True),
+        )
+        w._active_model = {"kind": "openai", "path": "demo", "endpoint": "http://localhost"}
+
+        first = w._build_session({"workspace": self.tmp, "sessionID": "conversation-a"})
+        first.history.append({"role": "user", "content": "first"})
+        second = w._build_session({"workspace": self.tmp, "sessionID": "conversation-b"})
+
+        self.assertIsNot(first, second)
+        self.assertEqual(second.session_id, "conversation-b")
+        self.assertEqual(second.history, [])
+
+    def test_permission_resolution_unblocks_chat_callback(self):
+        from lightlx.worker import protocol
+        from lightlx.worker.dispatch import Worker
+
+        out = []; w = Worker(write=lambda msg: out.append(msg), state_dir=self.tmp)
+        result = []
+        def ask(): result.append(w._permission_callback("write_file", {"path": "x.txt"}))
+        thread = threading.Thread(target=ask); thread.start()
+        deadline = time.time() + 1.0
+        while time.time() < deadline and not out: time.sleep(0.005)
+        event = next(m for m in out if m.get("method", "").endswith(protocol.EVENT_TOOL_PERMISSION_REQUESTED))
+        permission_id = event["params"]["permissionID"]
+        w.handle(_rpc(protocol.CMD_PERMISSION_RESOLVE, id=41, params={"permissionID": permission_id, "decision": "always"}))
+        thread.join(timeout=1.0)
+        self.assertEqual(result, ["allow"])
+        from lightlx.state import load_state
+        self.assertIn("write_file", load_state()["prefs"]["permission_allowlist"][str(Path.cwd())])
+
+    def test_download_start_returns_durable_job(self):
+        from lightlx.worker import protocol
+
+        w, out = self._worker()
+        w.handle(_rpc(protocol.CMD_DOWNLOADS_START, id=25, params={"repo": "owner/model"}))
+        result = next(m for m in out if m.get("id") == 25)["result"]
+        self.assertIn(result["status"], {"queued", "running", "failed"})
+        self.assertIn(result["jobID"], w._download_jobs)
+        thread = w._download_threads.get(result["jobID"])
+        if thread is not None:
+            thread.join(timeout=2.0)
+
+    def test_download_cancel_marks_job_and_emits_cancel_event(self):
+        from lightlx.worker import protocol
+
+        w, out = self._worker()
+        w._download_jobs["job-1"] = {"jobID": "job-1", "repo": "owner/model", "status": "running"}
+        w._download_cancels["job-1"] = __import__("lightlx.inference.cancel", fromlist=["CancelToken"]).CancelToken()
+        w.handle(_rpc(protocol.CMD_DOWNLOADS_CANCEL, id=26, params={"jobID": "job-1"}))
+        result = next(m for m in out if m.get("id") == 26)["result"]
+        self.assertEqual(result["status"], "cancelled")
+        self.assertTrue(w._download_cancels["job-1"].is_set())
 
     def test_workspace_select_persists_pref(self):
         from lightlx.state import load_state
@@ -178,6 +481,32 @@ class WorkerDispatchTests(unittest.TestCase):
         result = next(m for m in out if m.get("id") == 10)
         self.assertEqual(result["result"]["status"], "done")
 
+    def test_chat_send_emits_only_one_terminal_completion(self):
+        from lightlx.worker import protocol
+        from lightlx.worker.dispatch import Worker
+
+        class StubAgent:
+            def send(self, session, text, *, on_event, cancel=None, **kwargs):
+                on_event("text", text="done")
+                on_event("turn_end", status="done")
+                return MagicMock(status="done", text="done", steps=1)
+
+        out = []
+        worker = Worker(
+            write=lambda message: out.append(message),
+            state_dir=self.tmp,
+            agent_service=StubAgent(),
+        )
+        worker.handle(_rpc(protocol.CMD_CHAT_SEND, id=30, params={"text": "hello"}))
+
+        completed = [
+            message
+            for message in out
+            if message.get("method") == f"notifications/{protocol.EVENT_CHAT_COMPLETED}"
+        ]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]["params"]["status"], "done")
+
     def test_chat_cancel_sets_token(self):
         from lightlx.worker import protocol
         from lightlx.worker.dispatch import Worker
@@ -227,6 +556,30 @@ class WorkerDispatchTests(unittest.TestCase):
         self.assertTrue(cancel_result["result"].get("ok"))
         methods = [m.get("method") for m in out if m.get("method")]
         self.assertIn(f"notifications/{protocol.EVENT_CHAT_CANCELLED}", methods)
+
+    def test_async_chat_allows_cancel_on_worker_main_loop(self):
+        from lightlx.worker import protocol
+        from lightlx.worker.dispatch import Worker
+
+        started = threading.Event(); stopped = threading.Event()
+        class SlowAgent:
+            def send(self, session, text, *, on_event, cancel=None, **kwargs):
+                started.set()
+                while not cancel.is_set():
+                    time.sleep(0.005)
+                on_event("cancelled")
+                from lightlx.inference.cancel import GenerationCancelled
+                raise GenerationCancelled()
+
+        out = []
+        w = Worker(write=lambda msg: out.append(msg), state_dir=self.tmp, agent_service=SlowAgent(), async_chat=True)
+        w.handle(_rpc(protocol.CMD_CHAT_SEND, id=31, params={"text": "go", "requestID": "chat-31"}))
+        self.assertTrue(started.wait(1.0))
+        w.handle(_rpc(protocol.CMD_CHAT_CANCEL, id=32, params={"requestID": "chat-31"}))
+        deadline = time.time() + 1.0
+        while time.time() < deadline and not any(m.get("id") == 31 for m in out): time.sleep(0.005)
+        self.assertTrue(any(m.get("id") == 32 for m in out))
+        self.assertTrue(any(m.get("id") == 31 for m in out))
 
     def test_shutdown_flags_exit(self):
         from lightlx.worker import protocol

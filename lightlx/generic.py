@@ -21,8 +21,23 @@ import numpy as np
 from mlx.utils import tree_unflatten
 
 from mlx_lm.models.cache import make_prompt_cache
-from mlx_lm.models.switch_layers import SwitchGLU
-from mlx_lm.utils import _get_classes
+try:
+    from mlx_lm.models.switch_layers import SwitchGLU
+except ImportError as exc:
+    raise ImportError(
+        "LightLX generic engine needs mlx_lm.models.switch_layers.SwitchGLU; "
+        f"installed mlx-lm is incompatible: {exc}"
+    ) from exc
+try:
+    from mlx_lm.utils import _get_classes
+except ImportError:
+    try:
+        from mlx_lm.utils import get_classes as _get_classes  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "LightLX generic engine needs mlx_lm model-class lookup "
+            "(_get_classes/get_classes); installed mlx-lm is incompatible."
+        ) from exc
 
 from .weights import StreamingWeights
 
@@ -210,15 +225,20 @@ class _Bytes:
 class ResidentModel:
     """Fast path: the model FITS in RAM, so load it fully resident and run on the
     GPU at full speed — exactly like LM Studio / Ollama. No streaming, no overhead.
-    Exposes the same interface the CLI's generate loop expects."""
+    Exposes the inner mlx module + tokenizer from mlx_lm.load, plus vendor gen_cfg."""
 
     def __init__(self, model_dir, verbose=True):
         from mlx_lm import load as _load
+        from .sampler import resolve_generation_config
         if verbose:
             print("model fits in memory — loading fully resident (GPU, fast)...", flush=True)
-        self.model, self._tok = _load(model_dir)  # full in-memory load + eval
+        self.model, self.tokenizer = _load(model_dir)  # full in-memory load + eval
+        self._tok = self.tokenizer
         self.streaming = False
         self.w = _Bytes()  # bytes_read stays 0: nothing streams during generation
+        self.gen_cfg_vendor = resolve_generation_config(model_dir, self.model, self.tokenizer)
+        self.gen_cfg = dict(self.gen_cfg_vendor)
+        self.gen_cfg["_origins"] = dict(self.gen_cfg_vendor.get("_origins") or {})
         if verbose:
             print("  loaded resident.", flush=True)
 

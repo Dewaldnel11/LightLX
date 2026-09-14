@@ -1,5 +1,8 @@
+import fcntl
 import json
 import os
+import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -8,6 +11,7 @@ from ..state import STATE_DIR
 
 # Module global — reassigned by lightlx.paths.configure().
 SESS_DIR = os.path.join(STATE_DIR, "sessions")
+_SAVE_LOCK = threading.Lock()
 
 
 def _now():
@@ -42,13 +46,45 @@ def path_for(sid):
 
 
 def save_session(record: dict) -> str:
+    os.makedirs(SESS_DIR, exist_ok=True)
+    with _SAVE_LOCK:
+        lock_path = os.path.join(SESS_DIR, ".save.lock")
+        with open(lock_path, "a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                return _save_session(record)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _save_session(record: dict) -> str:
     sid = record.get("id") or new_id()
     record["id"] = sid
     record["updated"] = _now()
     record.setdefault("created", record["updated"])
     os.makedirs(SESS_DIR, exist_ok=True)
-    with open(path_for(sid), "w") as f:
-        json.dump(_safe(record), f, indent=2)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=SESS_DIR,
+            prefix=".session.",
+            suffix=".tmp",
+            delete=False,
+            encoding="utf-8",
+        ) as f:
+            temp_path = f.name
+            json.dump(_safe(record), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path_for(sid))
+        temp_path = None
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
     key = project_key(record)
     if key:
         for rec in list_sessions(200, one_per_project=False):
@@ -248,6 +284,7 @@ def record_from(sess, source=None):
         "workspace": ws,
         "history": hist,
         "pending": pending or None,
+        "kickoff_plan": getattr(sess, "kickoff_plan", None) or None,
         "in_progress": bool(pending),
         "provider": getattr(sess.provider, "label", ""),
         "kind": getattr(sess.provider, "kind", ""),

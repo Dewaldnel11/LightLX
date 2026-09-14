@@ -1,5 +1,10 @@
 """Non-interactive model/session catalog for the workbench worker."""
 
+import json
+import os
+import shutil
+from pathlib import Path
+
 from ..agent import sessions as session_store
 from ..agent.discover import iter_recents, list_connect_kinds, remote_ui_enabled
 from ..agent.providers import (
@@ -84,6 +89,84 @@ def probe_source(kind, **opts):
             "models": models,
             "auth_required": bool(r.get("auth_required")),
         }
-    if kind in ("mlx", "huggingface", "hub"):
-        return {"kind": kind if kind != "hub" else "huggingface", "ok": True, "models": []}
+    if kind == "mlx":
+        raw_path = opts.get("path") or opts.get("url")
+        if not raw_path:
+            return {"kind": "mlx", "ok": True, "status": "needs_setup", "models": []}
+        path = Path(str(raw_path)).expanduser().resolve()
+        if not is_model_dir(str(path)):
+            return {
+                "kind": "mlx",
+                "ok": False,
+                "status": "incompatible",
+                "path": str(path),
+                "error": "Choose a folder containing config.json and safetensors weights.",
+            }
+        try:
+            config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {
+                "kind": "mlx",
+                "ok": False,
+                "status": "incompatible",
+                "path": str(path),
+                "error": f"Could not read config.json: {exc}",
+            }
+        weight_bytes = sum(file.stat().st_size for file in path.glob("*.safetensors"))
+        from ..hub import FIT_RATIO, total_ram_bytes
+
+        memory_bytes = total_ram_bytes()
+        memory_fit = bool(weight_bytes and weight_bytes < FIT_RATIO * memory_bytes)
+        architecture = config.get("model_type") or (config.get("architectures") or ["unknown"])[0]
+        if memory_fit:
+            mode = "resident"
+        elif architecture == "glm_moe_dsa":
+            mode = "glm_streaming"
+        else:
+            mode = "generic_streaming"
+        quantization = config.get("quantization") or config.get("quantization_config") or {}
+        bits = quantization.get("bits") if isinstance(quantization, dict) else None
+        generation = {}
+        generation_path = path / "generation_config.json"
+        if generation_path.exists():
+            try:
+                generation = json.loads(generation_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                generation = {}
+        try:
+            disk_available = shutil.disk_usage(path).free
+        except OSError:
+            disk_available = 0
+        return {
+            "kind": "mlx",
+            "ok": True,
+            "status": "ready",
+            "path": str(path),
+            "architecture": str(architecture),
+            "weightBytes": weight_bytes,
+            "memoryBytes": memory_bytes,
+            "memoryFit": memory_fit,
+            "mode": mode,
+            "contextLength": int(config.get("max_position_embeddings") or config.get("model_max_length") or 0),
+            "quantization": f"{bits}-bit" if bits else "unquantized",
+            "sampling": generation,
+            "diskRequiredBytes": weight_bytes,
+            "diskAvailableBytes": disk_available,
+        }
+    if kind in ("huggingface", "hub"):
+        repo = (opts.get("repo") or opts.get("path") or opts.get("query") or "").strip()
+        if not repo:
+            return {"kind": "huggingface", "ok": True, "status": "needs_setup", "models": []}
+        from ..hub import HubError, normalize_repo_id, preflight, search_models
+
+        if not normalize_repo_id(repo):
+            return {"kind": "huggingface", "ok": True, "status": "search",
+                    "models": search_models(repo)}
+        try:
+            pf = preflight(repo)
+        except HubError as e:
+            return {"kind": "huggingface", "ok": False, "status": "error",
+                    "repo": repo, "error": str(e)}
+        return {"kind": "huggingface", "ok": pf.get("action") != "too_big",
+                "status": "preflight", **pf}
     return {"kind": kind or "unknown", "ok": False, "error": f"unsupported kind: {kind!r}"}

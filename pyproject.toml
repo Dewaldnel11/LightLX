@@ -5,7 +5,7 @@ description = "Run models too big for RAM on Apple Silicon — and talk to Ollam
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-dependencies = ["mlx>=0.30", "mlx-lm>=0.31.3", "transformers>=5.0", "numpy", "ml_dtypes", "huggingface_hub"]
+dependencies = ["mlx>=0.30", "mlx-lm>=0.31.3,<0.32", "transformers>=5.0,<6.0", "numpy", "ml_dtypes", "huggingface_hub"]
 
 [project.scripts]
 lightlx = "lightlx.cli:main"
