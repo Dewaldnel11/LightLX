@@ -322,7 +322,8 @@ class ToolsTests(unittest.TestCase):
     def test_bash_reports_workspace_changes_only_for_mutations(self):
         with tempfile.TemporaryDirectory(dir=os.getcwd()) as d:
             root = Path(d)
-            os.system(f"git -c init.templateDir= -C {root} init -q")
+            import subprocess as _sp
+            _sp.run(["git", "-c", "init.templateDir=", "-C", str(root), "init", "-q"], check=True)
             tools = BuiltinTools(Workspace(root))
             read_only = tools.bash("git status --short")
             self.assertNotIn("[lightlx:workspace-changed]", read_only)

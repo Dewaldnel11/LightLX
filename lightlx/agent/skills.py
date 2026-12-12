@@ -7,6 +7,34 @@ from pathlib import Path
 from ..state import STATE_DIR
 from .memory import git_root, split_frontmatter
 
+
+def _safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def _safe_iterdir(p: Path) -> list[Path]:
+    try:
+        return sorted(p.iterdir())
+    except OSError:
+        return []
+
+
+def _safe_glob(p: Path, pattern: str) -> list[Path]:
+    try:
+        return sorted(p.glob(pattern))
+    except OSError:
+        return []
+
 BANG = re.compile(r"^!`([^`]+)`\s*$", re.MULTILINE)
 BANG_FENCE = re.compile(r"^```!\s*\n(.*?)```", re.DOTALL | re.MULTILINE)
 
@@ -159,17 +187,17 @@ def discover_skills(workspace) -> dict[str, Skill]:
             when_to_use=spec.get("when_to_use") or "",
         )
     for source, folder in _skill_dirs(Path(workspace)):
-        if not folder.is_dir():
+        if not _safe_is_dir(folder):
             continue
         if folder.name in ("commands", "prompts"):
-            for p in sorted(folder.glob("*.md")):
+            for p in _safe_glob(folder, "*.md"):
                 sk = _load_skill_md(p.stem, p, source)
                 if sk:
                     found[sk.name] = sk
             continue
-        for child in sorted(folder.iterdir()):
-            md = child / "SKILL.md" if child.is_dir() else None
-            if md and md.is_file():
+        for child in _safe_iterdir(folder):
+            md = child / "SKILL.md" if _safe_is_dir(child) else None
+            if md and _safe_is_file(md):
                 sk = _load_skill_md(child.name, md, source)
                 if sk:
                     found[sk.name] = sk
@@ -206,8 +234,8 @@ def expand_skill(skill: Skill, arguments="", workspace=".") -> str:
     text = BANG.sub(bang, text)
     text = BANG_FENCE.sub(fence, text)
     extra = ""
-    if skill.path and skill.path.parent.is_dir() and skill.path.name == "SKILL.md":
-        sibs = [p.name for p in skill.path.parent.iterdir() if p.name != "SKILL.md" and not p.name.startswith(".")]
+    if skill.path and _safe_is_dir(skill.path.parent) and skill.path.name == "SKILL.md":
+        sibs = [p.name for p in _safe_iterdir(skill.path.parent) if p.name != "SKILL.md" and not p.name.startswith(".")]
         if sibs:
             extra = "\n\nSupporting files in " + str(skill.path.parent) + ": " + ", ".join(sibs)
     return f"# Skill: {skill.name}\n\n{text}{extra}".strip()
@@ -242,14 +270,14 @@ def list_importable(workspace=None) -> list[Skill]:
                 ("claude-commands", folder / ".claude" / "commands"),
             ])
     for source, folder in dirs:
-        if not folder.is_dir():
+        if not _safe_is_dir(folder):
             continue
         if folder.name in ("commands", "prompts"):
-            kids = [(p.stem, p) for p in folder.glob("*.md")]
+            kids = [(p.stem, p) for p in _safe_glob(folder, "*.md")]
         else:
-            kids = [(c.name, c / "SKILL.md") for c in folder.iterdir() if c.is_dir()]
+            kids = [(c.name, c / "SKILL.md") for c in _safe_iterdir(folder) if _safe_is_dir(c)]
         for name, path in kids:
-            if not path.is_file() or str(path) in seen:
+            if not _safe_is_file(path) or str(path) in seen:
                 continue
             seen.add(str(path))
             sk = _load_skill_md(name, path, source)

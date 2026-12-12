@@ -9,14 +9,14 @@ mkdir -p "$CACHE"
 
 # Keep this check independent of SwiftPM package caches. It is also the path
 # used by the release packager when SwiftPM cannot resolve an SDK package.
-swiftc -emit-module -emit-library \
+swiftc -disable-sandbox -emit-module -emit-library \
   -module-name LightLXWorkbenchCore \
   -module-cache-path "$CACHE" \
   -o "$BUILD/libLightLXWorkbenchCore.dylib" \
   -emit-module-path "$BUILD/LightLXWorkbenchCore.swiftmodule" \
   "$ROOT"/macos/LightLXWorkbench/Sources/LightLXWorkbenchCore/*.swift
 
-swiftc -typecheck \
+swiftc -disable-sandbox -typecheck \
   -module-cache-path "$CACHE" \
   -I "$BUILD" \
   "$ROOT"/macos/LightLXWorkbench/Sources/LightLXWorkbenchApp/*.swift

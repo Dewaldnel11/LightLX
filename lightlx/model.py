@@ -153,6 +153,10 @@ class StreamingGLM:
         self.a = args
         self.streaming = True
         self.w = StreamingWeights(model_dir)
+        from .sampler import resolve_generation_config
+        self.gen_cfg_vendor = resolve_generation_config(model_dir, self, None)
+        self.gen_cfg = dict(self.gen_cfg_vendor)
+        self.gen_cfg["_origins"] = dict(self.gen_cfg_vendor.get("_origins") or {})
         self.prefetch = Prefetcher(self.w) if prefetch else None  # async page-cache warming
         self.gather = False  # gather/scatter MoE — benchmarked SLOWER (0.76x); see notes. off by default.
         self.verbose = verbose

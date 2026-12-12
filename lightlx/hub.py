@@ -48,7 +48,13 @@ def total_ram_bytes():
 
 def disk_free_bytes(path):
     try:
-        return shutil.disk_usage(os.path.expanduser(path)).free
+        cur = os.path.abspath(os.path.expanduser(path))
+        while cur and not os.path.exists(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return shutil.disk_usage(cur).free
     except OSError:
         return 0
 
@@ -106,7 +112,6 @@ def preflight(repo_id, *, api=None, ram_bytes=None, dest_root=None):
     try:
         decision = resolve_download(rid, files, ram_bytes, mlx_ids=mlx_ids, card=card)
     except HubError as e:
-        dest = dest_for(rid, dest_root or MODELS_DIR)
         free = disk_free_bytes(dest_root or MODELS_DIR)
         return {
             "repo_id": rid, "action": "too_big", "weight_bytes": size,
@@ -115,7 +120,6 @@ def preflight(repo_id, *, api=None, ram_bytes=None, dest_root=None):
             "reason": str(e),
         }
     final_id = decision["repo_id"]
-    dest = dest_for(final_id, dest_root or MODELS_DIR)
     free = disk_free_bytes(dest_root or MODELS_DIR)
     return {
         "repo_id": rid, "action": decision["action"], "suggested": final_id,

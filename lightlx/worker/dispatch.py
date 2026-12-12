@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import sys
 import threading
 import os
@@ -12,6 +13,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .._version import VERSION
 from . import protocol
 from ..inference.cancel import CancelToken, GenerationCancelled
 from ..paths import configure as configure_paths, get_state_dir
@@ -24,12 +26,62 @@ WriteFn = Callable[[dict], None]
 
 
 def _pkg_version() -> str:
-    try:
-        from importlib.metadata import version
+    return VERSION
 
-        return version("lightlx")
-    except Exception:
-        return "0.0.0"
+
+def _build_permission_preview(name: str, args: dict, workspace: str) -> str:
+    """Build a human-readable diff or command preview for Ask permission cards."""
+    args = args or {}
+    if name == "bash":
+        cmd = str(args.get("command") or "").strip()
+        wd = str(args.get("workdir") or workspace or ".")
+        return f"$ {cmd}\n(workdir: {wd})" if cmd else ""
+    if name in ("edit_file", "write_file"):
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return ""
+        try:
+            ws_root = Path(workspace or ".").expanduser().resolve()
+            target = Path(raw_path).expanduser()
+            if not target.is_absolute():
+                target = ws_root / target
+            target = target.resolve()
+            old_lines: list[str] = []
+            if target.is_file():
+                old_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            if name == "edit_file":
+                old_str = str(args.get("old_string") or "")
+                new_str = str(args.get("new_string") or "")
+                if old_lines:
+                    old_text = "\n".join(old_lines)
+                    replace_all = bool(args.get("replace_all"))
+                    new_text = (
+                        old_text.replace(old_str, new_str)
+                        if replace_all
+                        else old_text.replace(old_str, new_str, 1)
+                    )
+                    new_lines = new_text.splitlines()
+                else:
+                    old_lines = old_str.splitlines()
+                    new_lines = new_str.splitlines()
+            else:
+                new_lines = str(args.get("content") or "").splitlines()
+            diff = list(
+                difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile=f"a/{raw_path}",
+                    tofile=f"b/{raw_path}",
+                    lineterm="",
+                    n=2,
+                )
+            )
+            if len(diff) > 120:
+                diff = diff[:120] + [f"… ({len(diff) - 120} more diff lines)"]
+            return "\n".join(diff)
+        except Exception:
+            return ""
+    return ""
 
 
 def _module_available(name: str) -> bool:
@@ -101,6 +153,7 @@ class Worker:
         self._permission_metadata: dict[str, dict[str, str]] = {}
         self._permission_lock = threading.Lock()
         self._permission_context = threading.local()
+        self._inference_lock = threading.RLock()
 
     def _write(self, message: dict) -> None:
         with self._write_lock:
@@ -355,34 +408,38 @@ class Worker:
             )
             self._error(request, -32011, f"model load failed: {exc}")
             return
-        previous_session = self._agent_session
-        previous_provider = self._loaded_provider
-        for sess in list(getattr(self, "_agent_sessions", {}).values()):
-            try:
-                close_sess = getattr(sess, "close", None)
-                if callable(close_sess):
-                    close_sess()
-            except Exception:
-                pass
-        self._agent_sessions = {}
-        self._agent_session_id = None
-        if previous_session is not None:
-            try:
-                previous_session.close()
-            except Exception:
-                pass
-        if previous_provider is not None and previous_provider is not provider:
-            close = getattr(previous_provider, "close", None)
-            if callable(close):
+        with self._cancels_lock:
+            for token in list(self._cancels.values()):
+                token.set()
+        with self._inference_lock:
+            previous_session = self._agent_session
+            previous_provider = self._loaded_provider
+            for sess in list(getattr(self, "_agent_sessions", {}).values()):
                 try:
-                    close()
+                    close_sess = getattr(sess, "close", None)
+                    if callable(close_sess):
+                        close_sess()
                 except Exception:
                     pass
-        self._agent_session = None
-        self._loaded_provider = provider
-        self._loaded_native_tools = bool(native_tools)
-        candidate["status"] = "ready"
-        self._active_model = candidate
+            self._agent_sessions = {}
+            self._agent_session_id = None
+            if previous_session is not None:
+                try:
+                    previous_session.close()
+                except Exception:
+                    pass
+            if previous_provider is not None and previous_provider is not provider:
+                close = getattr(previous_provider, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            self._agent_session = None
+            self._loaded_provider = provider
+            self._loaded_native_tools = bool(native_tools)
+            candidate["status"] = "ready"
+            self._active_model = candidate
         state = state_mod.load_state()
         # API keys are process-local credentials; never write them to the
         # portable JSON state file. The user can re-enter one after relaunch.
@@ -397,27 +454,31 @@ class Worker:
         self._reply(request, {"model": self._active_model})
 
     def _models_unload(self, request: dict, params: dict) -> None:
-        previous = self._active_model
-        for sess in list(getattr(self, "_agent_sessions", {}).values()):
-            try:
-                close_sess = getattr(sess, "close", None)
-                if callable(close_sess):
-                    close_sess()
-            except Exception:
-                pass
-        self._agent_sessions = {}
-        self._agent_session_id = None
-        if self._agent_session is not None:
-            try: self._agent_session.close()
-            except Exception: pass
-        self._agent_session = None; self._active_model = None
-        provider = self._loaded_provider
-        self._loaded_provider = None
-        if provider is not None:
-            close = getattr(provider, "close", None)
-            if callable(close):
-                try: close()
+        with self._cancels_lock:
+            for token in list(self._cancels.values()):
+                token.set()
+        with self._inference_lock:
+            previous = self._active_model
+            for sess in list(getattr(self, "_agent_sessions", {}).values()):
+                try:
+                    close_sess = getattr(sess, "close", None)
+                    if callable(close_sess):
+                        close_sess()
+                except Exception:
+                    pass
+            self._agent_sessions = {}
+            self._agent_session_id = None
+            if self._agent_session is not None:
+                try: self._agent_session.close()
                 except Exception: pass
+            self._agent_session = None; self._active_model = None
+            provider = self._loaded_provider
+            self._loaded_provider = None
+            if provider is not None:
+                close = getattr(provider, "close", None)
+                if callable(close):
+                    try: close()
+                    except Exception: pass
         state = state_mod.load_state()
         state.setdefault("prefs", {}).pop("active_model", None)
         state_mod.save_state(state)
@@ -606,16 +667,32 @@ class Worker:
 
     def _permission_callback(self, name: str, args: dict) -> str:
         request_id = getattr(self._permission_context, "request_id", "0")
-        workspace = getattr(getattr(self._agent_session, "ws", None), "root", None) or self._workspace or os.getcwd()
+        workspace = (
+            getattr(self._permission_context, "workspace", None)
+            or getattr(getattr(self._agent_session, "ws", None), "root", None)
+            or self._workspace
+            or os.getcwd()
+        )
         state = state_mod.load_state(); allowlist = (state.get("prefs") or {}).get("permission_allowlist", {})
         if name in list(allowlist.get(str(workspace), [])): return "allow"
         permission_id = uuid.uuid4().hex
+        preview = _build_permission_preview(name, args or {}, str(workspace))
         waiter = threading.Event()
         with self._permission_lock:
             self._permission_waiters[permission_id] = waiter
             self._permission_metadata[permission_id] = {"name": name, "workspace": str(workspace)}
             self._permission_decisions[permission_id] = "deny"
-        self._notify(protocol.EVENT_TOOL_PERMISSION_REQUESTED, {"permissionID": permission_id, "name": name, "args": dict(args or {}), "detail": f"{name} {args or {}}"}, request_id=request_id)
+        self._notify(
+            protocol.EVENT_TOOL_PERMISSION_REQUESTED,
+            {
+                "permissionID": permission_id,
+                "name": name,
+                "args": dict(args or {}),
+                "detail": f"{name} {args or {}}",
+                "preview": preview,
+            },
+            request_id=request_id,
+        )
         waiter.wait(timeout=300)
         with self._permission_lock:
             decision = self._permission_decisions.pop(permission_id, "deny")
@@ -652,13 +729,14 @@ class Worker:
 
     def _resolve_session(self, params: dict):
         """Return a session-like object for chat.send (injectable factory or stub)."""
-        sid = str(params.get("sessionID") or params.get("sessionId") or "default")
+        raw_sid = params.get("sessionID") or params.get("sessionId")
+        sid = str(raw_sid).strip() if raw_sid else uuid.uuid4().hex[:12]
         if self._session_factory is not None:
             return self._session_factory(params)
         if sid in self._open_sessions and hasattr(self._open_sessions[sid], "provider"):
             return self._open_sessions[sid]
         if self._agent is None:
-            return self._build_session(params)
+            return self._build_session({**params, "sessionID": sid})
         # Minimal stub session for injectable agent services that ignore session shape
         ws = (
             params.get("workspace")
@@ -673,7 +751,8 @@ class Worker:
             raise RuntimeError("select and activate a model before chatting")
         from ..agent.repl import AgentSession, apply_record
 
-        sid = str(params.get("sessionID") or params.get("sessionId") or "default")
+        raw_sid = params.get("sessionID") or params.get("sessionId")
+        sid = str(raw_sid).strip() if raw_sid else uuid.uuid4().hex[:12]
         existing = self._agent_sessions.get(sid)
         if existing is not None:
             self._agent_session = existing
@@ -732,9 +811,37 @@ class Worker:
 
     def _map_agent_event(self, kind: str, kw: dict, *, request_id: str) -> None:
         if kind in ("text", "token"):
+            delta = kw.get("text") or kw.get("delta") or ""
+            depth = int(kw.get("depth") or 0)
+            if depth > 0:
+                self._notify(
+                    protocol.EVENT_SUBAGENT_PROGRESS,
+                    {"delta": delta, "depth": depth},
+                    request_id=request_id,
+                )
+                return
             self._notify(
                 protocol.EVENT_CHAT_TOKEN,
-                {"text": kw.get("text") or kw.get("delta") or ""},
+                {"text": delta},
+                request_id=request_id,
+            )
+        elif kind in ("inference.progress", "layer_progress"):
+            done = int(kw.get("done") or 0)
+            total = int(kw.get("total") or 0)
+            bytes_read = int(kw.get("bytesRead") or kw.get("bytes_read") or 0)
+            elapsed = float(kw.get("elapsed") or 0.0)
+            gbps = (bytes_read / 1e9) / elapsed if elapsed > 1e-3 else 0.0
+            eta = (elapsed / done) * max(total - done, 0) if done > 0 and total > 0 else 0.0
+            self._notify(
+                protocol.EVENT_INFERENCE_PROGRESS,
+                {
+                    "done": done,
+                    "total": total,
+                    "bytesRead": bytes_read,
+                    "elapsed": elapsed,
+                    "gbps": round(gbps, 3),
+                    "etaSeconds": round(eta, 1),
+                },
                 request_id=request_id,
             )
         elif kind in ("model_start", "turn_start", "started"):
@@ -775,23 +882,45 @@ class Worker:
         with self._cancels_lock:
             self._cancels[request_id] = cancel
 
-        self._notify(protocol.EVENT_CHAT_STARTED, {}, request_id=request_id)
-
         def on_event(kind, **kw):
             self._map_agent_event(kind, kw, request_id=request_id)
 
         session = self._resolve_session(params)
+        session_id = (
+            getattr(session, "session_id", None)
+            or (session.get("id") if isinstance(session, dict) else None)
+            or str(params.get("sessionID") or params.get("sessionId") or "")
+        )
+        session_ws = (
+            getattr(getattr(session, "ws", None), "root", None)
+            or (session.get("workspace") if isinstance(session, dict) else None)
+            or params.get("workspace")
+            or self._workspace
+        )
+        self._notify(
+            protocol.EVENT_CHAT_STARTED,
+            {"sessionID": session_id} if session_id else {},
+            request_id=request_id,
+        )
         agent = self._get_agent(params)
         try:
             self._permission_context.request_id = request_id
-            result = agent.send(
-                session, text, on_event=on_event, cancel=cancel
+            self._permission_context.workspace = str(session_ws) if session_ws else None
+            with self._inference_lock:
+                result = agent.send(
+                    session, text, on_event=on_event, cancel=cancel
+                )
+            final_sid = (
+                getattr(session, "session_id", None)
+                or (session.get("id") if isinstance(session, dict) else None)
+                or session_id
             )
             status = getattr(result, "status", None) or (
                 result.get("status") if isinstance(result, dict) else "done"
             )
             body = {
                 "status": status,
+                "sessionID": final_sid,
                 "text": getattr(result, "text", None)
                 if not isinstance(result, dict)
                 else result.get("text"),
@@ -801,13 +930,13 @@ class Worker:
             }
             self._notify(
                 protocol.EVENT_CHAT_COMPLETED,
-                {"status": status},
+                {"status": status, **({"sessionID": final_sid} if final_sid else {})},
                 request_id=request_id,
             )
             self._reply(request, body)
         except GenerationCancelled:
             self._notify(protocol.EVENT_CHAT_CANCELLED, {}, request_id=request_id)
-            self._reply(request, {"status": "cancelled"})
+            self._reply(request, {"status": "cancelled", **({"sessionID": session_id} if session_id else {})})
         except Exception as e:
             self._notify(
                 protocol.EVENT_ERROR_RAISED,
@@ -817,6 +946,7 @@ class Worker:
             self._error(request, -32000, str(e))
         finally:
             self._permission_context.request_id = None
+            self._permission_context.workspace = None
             with self._cancels_lock:
                 self._cancels.pop(request_id, None)
 
@@ -833,9 +963,15 @@ class Worker:
         if not getattr(session, "pending", None):
             self._reply(request, {"status": "nothing_to_resume"})
             return
-        request_id = self._request_id(request, params); cancel = CancelToken(); self._cancels[request_id] = cancel
+        request_id = self._request_id(request, params); cancel = CancelToken()
+        with self._cancels_lock:
+            self._cancels[request_id] = cancel
         try:
-            result = self._get_agent(params).resume(session, on_event=lambda kind, **kw: self._map_agent_event(kind, kw, request_id=request_id), cancel=cancel)
+            self._permission_context.request_id = request_id
+            ws = getattr(getattr(session, "ws", None), "root", None) or params.get("workspace") or self._workspace
+            self._permission_context.workspace = str(ws) if ws else None
+            with self._inference_lock:
+                result = self._get_agent(params).resume(session, on_event=lambda kind, **kw: self._map_agent_event(kind, kw, request_id=request_id), cancel=cancel)
             status = getattr(result, "status", "done") if result else "done"
             self._notify(protocol.EVENT_CHAT_COMPLETED, {"status": status}, request_id=request_id)
             self._reply(request, {"status": status})
@@ -846,7 +982,10 @@ class Worker:
             self._notify(protocol.EVENT_ERROR_RAISED, {"message": str(exc)}, request_id=request_id)
             self._error(request, -32000, str(exc))
         finally:
-            self._cancels.pop(request_id, None)
+            self._permission_context.request_id = None
+            self._permission_context.workspace = None
+            with self._cancels_lock:
+                self._cancels.pop(request_id, None)
 
     def _worker_shutdown(self, request: dict, params: dict) -> None:
         for token in list(self._download_cancels.values()):

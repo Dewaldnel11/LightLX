@@ -598,6 +598,61 @@ class WorkerDispatchTests(unittest.TestCase):
         self.assertIn("error", err)
         self.assertEqual(err["error"]["code"], -32601)
 
+    def test_subagent_tokens_do_not_bleed_into_chat_token(self):
+        from lightlx.worker import protocol
+        from lightlx.worker.dispatch import Worker
+
+        class SubagentStub:
+            def send(self, session, text, *, on_event, cancel=None, **kwargs):
+                on_event("text", text="internal subagent note", depth=1)
+                on_event("inference.progress", done=10, total=20, bytesRead=1_000_000_000, elapsed=1.0)
+                on_event("text", text="final answer", depth=0)
+                return MagicMock(status="done", text="final answer", steps=1)
+
+        out = []
+        w = Worker(write=lambda msg: out.append(msg), state_dir=self.tmp, agent_service=SubagentStub())
+        w.handle(_rpc(protocol.CMD_CHAT_SEND, id=60, params={"text": "hi", "requestID": "req-60"}))
+
+        chat_tokens = [
+            m["params"]["text"]
+            for m in out
+            if m.get("method") == f"notifications/{protocol.EVENT_CHAT_TOKEN}"
+        ]
+        subagent_events = [
+            m["params"]
+            for m in out
+            if m.get("method") == f"notifications/{protocol.EVENT_SUBAGENT_PROGRESS}"
+        ]
+        progress_events = [
+            m["params"]
+            for m in out
+            if m.get("method") == f"notifications/{protocol.EVENT_INFERENCE_PROGRESS}"
+        ]
+        self.assertEqual(chat_tokens, ["final answer"])
+        self.assertEqual(len(subagent_events), 1)
+        self.assertEqual(subagent_events[0]["delta"], "internal subagent note")
+        self.assertEqual(len(progress_events), 1)
+        self.assertEqual(progress_events[0]["done"], 10)
+        self.assertEqual(progress_events[0]["total"], 20)
+        self.assertGreater(progress_events[0]["gbps"], 0.0)
+        result = next(m for m in out if m.get("id") == 60)["result"]
+        self.assertTrue(result.get("sessionID"))
+
+    def test_permission_preview_contains_unified_diff_for_edit_file(self):
+        from lightlx.worker.dispatch import _build_permission_preview
+
+        p = Path(self.tmp) / "hello.py"
+        p.write_text("x = 1\ny = 2\n", encoding="utf-8")
+        preview = _build_permission_preview(
+            "edit_file",
+            {"path": "hello.py", "old_string": "x = 1", "new_string": "x = 42"},
+            self.tmp,
+        )
+        self.assertIn("-x = 1", preview)
+        self.assertIn("+x = 42", preview)
+        bash_prev = _build_permission_preview("bash", {"command": "pytest -q"}, self.tmp)
+        self.assertIn("$ pytest -q", bash_prev)
+
 
 class WorkerEntrypointTests(unittest.TestCase):
     def test_subprocess_bootstrap_ready_shutdown(self):

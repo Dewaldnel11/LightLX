@@ -6,6 +6,34 @@ from pathlib import Path
 
 from ..state import STATE_DIR
 
+
+def _safe_exists(p: Path) -> bool:
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def _safe_rglob(p: Path, pattern: str) -> list[Path]:
+    try:
+        return sorted(p.rglob(pattern))
+    except OSError:
+        return []
+
 INSTR_NAMES = (
     "LIGHTLX.md",
     "LIGHTLX.local.md",
@@ -146,7 +174,12 @@ def load_instructions(workspace, touched_paths=None) -> list[tuple[str, str]]:
     seen = set()
 
     def add(label, path: Path):
-        key = str(path.resolve()) if path.exists() else None
+        if not _safe_exists(path):
+            return
+        try:
+            key = str(path.resolve())
+        except OSError:
+            return
         if not key or key in seen:
             return
         seen.add(key)
@@ -154,10 +187,10 @@ def load_instructions(workspace, touched_paths=None) -> list[tuple[str, str]]:
         if body.strip():
             out.append((label, body.strip()))
 
-    if USER_INSTR.is_file():
+    if _safe_is_file(USER_INSTR):
         add("user LIGHTLX.md", USER_INSTR)
-    if USER_RULES.is_dir():
-        for p in sorted(USER_RULES.rglob("*.md")):
+    if _safe_is_dir(USER_RULES):
+        for p in _safe_rglob(USER_RULES, "*.md"):
             add(f"user rules/{p.name}", p)
 
     for folder in _walk_dirs(ws):
@@ -167,9 +200,9 @@ def load_instructions(workspace, touched_paths=None) -> list[tuple[str, str]]:
             add(str(rel), folder / rel)
         for rd in RULE_DIRS:
             d = folder / rd
-            if not d.is_dir():
+            if not _safe_is_dir(d):
                 continue
-            for p in sorted(d.rglob("*.md")):
+            for p in _safe_rglob(d, "*.md"):
                 meta, body = split_frontmatter(_read(p))
                 if not rule_applies(meta, touched_paths):
                     continue
@@ -208,7 +241,7 @@ class MemoryStore:
             )
 
     def load_index(self) -> str:
-        if not self.index.is_file():
+        if not _safe_is_file(self.index):
             return ""
         text = _COMMENT.sub("", self.index.read_text(errors="replace"))
         lines = text.splitlines()
@@ -218,14 +251,17 @@ class MemoryStore:
         return clipped.strip()
 
     def list_files(self) -> list[str]:
-        if not self.dir.is_dir():
+        if not _safe_is_dir(self.dir):
             return []
-        return sorted(p.name for p in self.dir.glob("*.md"))
+        try:
+            return sorted(p.name for p in self.dir.glob("*.md"))
+        except OSError:
+            return []
 
     def read(self, name="MEMORY.md") -> str:
         name = Path(name).name
         p = self.dir / name
-        if not p.is_file():
+        if not _safe_is_file(p):
             return f"error: no memory file {name}"
         return _read(p, 60_000)
 

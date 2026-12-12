@@ -30,7 +30,23 @@ MUTATING_TOOLS = frozenset({
 })
 
 _DESTRUCTIVE_BASH = re.compile(
-    r"(?:^|[;&|]\s*)(?:sudo\b|rm\s+-[^\s]*[rf]|mkfs\b|dd\s+if=)",
+    r"(?:^|[;&|]\s*)(?:"
+    r"sudo\b|"
+    r"rm\s+-[^\s]*[rf]|"
+    r"mkfs\b|"
+    r"dd\s+if=|"
+    r"git\s+reset\s+--hard\b|"
+    r"git\s+clean\s+-[^\s]*[fd]|"
+    r"git\s+push\b[^\n;&|]*(?:--force|-f)\b|"
+    r"git\s+checkout\s+--\b|"
+    r"find\b[^\n;&|]*\s-delete\b|"
+    r"chmod\s+-[^\s]*R|"
+    r"chown\b|"
+    r"diskutil\b|"
+    r"launchctl\b"
+    r")|"
+    r"(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python\d*)\b|"
+    r">{1,2}\s*/(?!(?:tmp|private/tmp|dev/null)(?:/|$|\s))",
     re.I,
 )
 
@@ -134,7 +150,7 @@ def _target_path(tool_name: str, args: dict | None, workspace: str) -> Path | No
         if wd:
             return _resolve_path(wd, workspace)
         return Path(workspace).expanduser().resolve()
-    for key in ("path", "file", "filename"):
+    for key in ("path", "file", "filename", "workdir", "dir", "directory", "destination", "target"):
         if args.get(key):
             return _resolve_path(args[key], workspace)
     return None

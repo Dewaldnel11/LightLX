@@ -1,3 +1,4 @@
+import inspect
 import re
 import subprocess
 import time
@@ -460,10 +461,36 @@ def run_agent(
                 streamed.append(piece)
                 gate.feed(piece)
 
-            comp = provider.complete(
-                payload, tools=tools, max_tokens=n_out,
-                temperature=temperature, on_text=on_piece,
-            )
+            def on_layer(done, total, bytes_read, elapsed):
+                if on_event:
+                    on_event(
+                        "inference.progress",
+                        done=done,
+                        total=total,
+                        bytesRead=bytes_read,
+                        elapsed=elapsed,
+                        depth=depth,
+                    )
+
+            comp_kw = {
+                "tools": tools,
+                "max_tokens": n_out,
+                "temperature": temperature,
+                "on_text": on_piece,
+            }
+            try:
+                sig = inspect.signature(provider.complete)
+                pnames = sig.parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in pnames.values())
+            except (TypeError, ValueError):
+                pnames = {}
+                has_varkw = False
+            if has_varkw or "cancel" in pnames:
+                comp_kw["cancel"] = cancel
+            if has_varkw or "on_layer" in pnames:
+                comp_kw["on_layer"] = on_layer
+
+            comp = provider.complete(payload, **comp_kw)
             gate.close()
         except Exception as e:
             if on_event:

@@ -405,6 +405,116 @@ final class WorkbenchViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testSubsequentSendForwardsPersistedSessionID() async throws {
+        final class SessionIDBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+            func append(_ id: String) { lock.withLock { values.append(id) } }
+            var snapshot: [String] { lock.withLock { values } }
+        }
+        let box = SessionIDBox()
+        let process = RestartableFakeProcess { request in
+            if request.method == "chat.send", let sid = request.params?["sessionID"]?.textValue {
+                box.append(sid)
+                return .object(["status": .string("done"), "text": .string("ok"), "sessionID": .string(sid)])
+            }
+            return .object(["ok": .bool(true)])
+        }
+        let client = WorkerClient(command: WorkerCommand(executable: "fake"), launcher: RestartableFakeLauncher([process]))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = WorkbenchViewModel(client: client, store: RestorationStore(directory: directory))
+        model.start()
+        try await waitUntil { model.workerState == .ready }
+
+        model.composer = "first"
+        model.send()
+        try await waitUntil { !model.isSending }
+        let firstID = try XCTUnwrap(model.snapshot.sessionID)
+
+        model.composer = "second"
+        model.send()
+        try await waitUntil { !model.isSending }
+
+        XCTAssertEqual(box.snapshot, [firstID, firstID])
+        await client.stop()
+    }
+
+    @MainActor
+    func testInferenceProgressUpdatesTelemetryAndClearsOnCompletion() async throws {
+        let process = RestartableFakeProcess()
+        let client = WorkerClient(command: WorkerCommand(executable: "fake"), launcher: RestartableFakeLauncher([process]))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = WorkbenchViewModel(client: client, store: RestorationStore(directory: directory))
+        model.start()
+        try await waitUntil { model.workerState == .ready }
+
+        try process.emitEvent("inference.progress", requestID: "9", sequence: 1, payload: [
+            "done": .number(39),
+            "total": .number(78),
+            "gbps": .number(1.5),
+            "etaSeconds": .number(20),
+        ])
+        try await waitUntil { model.inferenceProgressText != nil }
+        XCTAssertEqual(model.inferenceFraction ?? 0, 0.5, accuracy: 0.01)
+        XCTAssertTrue(model.inferenceProgressText?.contains("Layer 39/78") == true)
+
+        try process.emitEvent("chat.completed", requestID: "9", sequence: 2, payload: ["status": .string("done")])
+        try await waitUntil { model.inferenceProgressText == nil }
+        XCTAssertNil(model.inferenceFraction)
+        await client.stop()
+    }
+
+    @MainActor
+    func testPermissionRequestPopulatesDiffPreview() async throws {
+        let process = RestartableFakeProcess()
+        let client = WorkerClient(command: WorkerCommand(executable: "fake"), launcher: RestartableFakeLauncher([process]))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = WorkbenchViewModel(client: client, store: RestorationStore(directory: directory))
+        model.start()
+        try await waitUntil { model.workerState == .ready }
+
+        try process.emitEvent("tool.permissionRequested", requestID: "12", sequence: 1, payload: [
+            "permissionID": .string("perm-1"),
+            "name": .string("edit_file"),
+            "detail": .string("edit_file foo.py"),
+            "preview": .string("--- a/foo.py\n+++ b/foo.py\n-old\n+new"),
+        ])
+        try await waitUntil { model.permissionRequest != nil }
+        XCTAssertEqual(model.permissionRequest?.preview, "--- a/foo.py\n+++ b/foo.py\n-old\n+new")
+        await client.stop()
+    }
+
+    @MainActor
+    func testRemoteAPIKeyStoredInCredentialsNotSnapshot() async throws {
+        let credentials = InMemoryCredentialStore()
+        let process = RestartableFakeProcess { request in
+            if request.method == "models.activate" {
+                return .object(["model": .object([
+                    "id": .string("openai:gpt-test"),
+                    "path": .string("gpt-test"),
+                    "kind": .string("openai"),
+                    "endpoint": .string("https://api.example.com"),
+                ])])
+            }
+            return .object(["ok": .bool(true)])
+        }
+        let client = WorkerClient(command: WorkerCommand(executable: "fake"), launcher: RestartableFakeLauncher([process]))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = RestorationStore(directory: directory)
+        let model = WorkbenchViewModel(client: client, store: store, credentials: credentials)
+        model.start()
+        try await waitUntil { model.workerState == .ready }
+
+        model.activateRemote(kind: "openai", model: "gpt-test", endpoint: "https://api.example.com", apiKey: "sk-secret-123")
+        try await waitUntil { model.snapshot.modelConnectionID == "openai:gpt-test" }
+
+        XCTAssertEqual(credentials.read(account: "openai:https://api.example.com"), "sk-secret-123")
+        let rawSnapshot = try String(contentsOf: store.url, encoding: .utf8)
+        XCTAssertFalse(rawSnapshot.contains("sk-secret-123"))
+        await client.stop()
+    }
+
+    @MainActor
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @escaping @MainActor () -> Bool

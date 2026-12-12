@@ -88,13 +88,24 @@ private struct ChatView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(model.messages) { message in
-                        VStack(alignment: .leading, spacing: 4) { Text(message.role == "user" ? "YOU" : "LIGHTLX").font(.caption.bold().monospaced()).foregroundStyle(.secondary); Text(message.text).textSelection(.enabled) }.frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(message.role == "user" ? "YOU" : "LIGHTLX").font(.caption.bold().monospaced()).foregroundStyle(.secondary)
+                            RichMessageView(text: message.text, role: message.role)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if model.kickoffAwaitingApproval { KickoffApprovalCard(approve: model.approveKickoff, deny: model.denyKickoff) }
                     if let request = model.permissionRequest { PermissionCard(request: request, resolve: model.resolvePermission) }
                 }.padding()
             }
             Divider()
+            if let progressText = model.inferenceProgressText {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let fraction = model.inferenceFraction {
+                        ProgressView(value: fraction)
+                    }
+                    Text(progressText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }.padding(.horizontal).padding(.top, 8)
+            }
             if model.contextWindow > 0 {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: model.contextFraction)
@@ -115,7 +126,26 @@ private struct ChatView: View {
 }
 
 private struct KickoffApprovalCard: View { let approve: () -> Void; let deny: () -> Void; var body: some View { VStack(alignment: .leading, spacing: 8) { Text("Plan ready for approval").font(.headline); Text("Review the plan above. Implementation starts only after you approve it.").font(.callout).foregroundStyle(.secondary); HStack { Button("Approve and implement", action: approve).buttonStyle(.borderedProminent); Button("Deny", action: deny).buttonStyle(.bordered) } }.padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 8)) } }
-private struct PermissionCard: View { let request: PermissionRequest; let resolve: (String) -> Void; var body: some View { VStack(alignment: .leading, spacing: 8) { Text("Permission required").font(.headline); Text(request.tool).font(.subheadline.bold()); Text(request.detail).font(.callout).foregroundStyle(.secondary); HStack { Button("Allow Once") { resolve("allow") }.buttonStyle(.borderedProminent); Button("Always Allow") { resolve("always") }.buttonStyle(.bordered); Button("Deny") { resolve("deny") }.buttonStyle(.bordered) } }.padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 8)) } }
+private struct PermissionCard: View {
+    let request: PermissionRequest
+    let resolve: (String) -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Permission required").font(.headline)
+            Text(request.tool).font(.subheadline.bold())
+            if !request.preview.isEmpty {
+                DiffPreviewView(preview: request.preview)
+            } else {
+                Text(request.detail).font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Allow Once") { resolve("allow") }.buttonStyle(.borderedProminent)
+                Button("Always Allow") { resolve("always") }.buttonStyle(.bordered)
+                Button("Deny") { resolve("deny") }.buttonStyle(.bordered)
+            }
+        }.padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
 private struct InspectorView: View {
     @ObservedObject var model: WorkbenchViewModel
     var body: some View {
@@ -255,12 +285,16 @@ private struct SettingsView: View {
             }
             Section("Inference") {
                 Slider(value: $model.temperature, in: 0...2, step: 0.05) { Text("Temperature") } minimumValueLabel: { Text("0") } maximumValueLabel: { Text("2") }
+                    .onChange(of: model.temperature) { _, _ in model.scheduleAutoSaveSettings() }
                 LabeledContent("Temperature", value: model.temperature.formatted(.number.precision(.fractionLength(2))))
                 Stepper("Reply cap: \(model.agentMaxTokens == 0 ? "Automatic" : model.agentMaxTokens.formatted())", value: $model.agentMaxTokens, in: 0...131_072, step: 512)
+                    .onChange(of: model.agentMaxTokens) { _, _ in model.scheduleAutoSaveSettings() }
             }
             Section("Brain") {
                 Toggle("Enable idle brain processing", isOn: $model.brainEnabled)
+                    .onChange(of: model.brainEnabled) { _, _ in model.scheduleAutoSaveSettings() }
                 Stepper("Idle delay: \(model.brainIdleSeconds) seconds", value: $model.brainIdleSeconds, in: 60...86_400, step: 60)
+                    .onChange(of: model.brainIdleSeconds) { _, _ in model.scheduleAutoSaveSettings() }
             }
             Section("MCP") {
                 Text("Servers are read from the LightLX MCP configuration and scoped to the active workspace.").font(.caption).foregroundStyle(.secondary)

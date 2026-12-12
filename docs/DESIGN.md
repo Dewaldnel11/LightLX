@@ -335,3 +335,26 @@ arm64-only Python 3.12 runtime and locked wheelhouse through
 `LIGHTLX_SIGNING_IDENTITY`. The deterministic worker smoke test is
 `scripts/acceptance_worker.py`. Terminal CLI removal remains gated on the full
 clean-user packaged journeys in the Workbench specification.
+
+---
+
+## Native C+GCD I/O, KV-Cache Reuse & Workbench Phase 3 Hardening
+
+- **Native Apple C + Grand Central Dispatch I/O (`lightlx/csrc/fastio.c`, `lightlx/_fastio.py`)**:
+  `StreamingWeights` now maintains a thread-safe refcounted LRU file descriptor cache opened
+  with Darwin `fcntl(fd, F_NOCACHE, 1)`, reads directly into pre-allocated contiguous `numpy`
+  buffers (eliminating intermediate Python `bytes` and `b"".join` double copies), and issues
+  parallel NVMe queue-depth `pread` batches via `dispatch_apply` outside the GIL—including
+  direct strided slice reads for stacked MoE tensors (`read_batch_stacked`) with zero `mx.stack`.
+- **Hybrid Dense+MoE, Quantized Streaming & Prefix KV-Cache Reuse (`lightlx/generic.py`, `lightlx/inference/generate.py`)**:
+  `GenericStreamingModel` supports mixed dense/MoE architectures via per-kind prototypes, both
+  unstacked HF and stacked `mlx-community` 4-bit/8-bit MoE shards, non-greedy vendor sampling,
+  prefix-matched KV-cache reuse across multi-turn chats and agent tool steps, and optional
+  speculative decoding (`draft_model`).
+- **Workbench Reliability & Native UX (`macos/LightLXWorkbench`, `lightlx/worker/dispatch.py`)**:
+  Cooperative `cancel` and streaming `inference.progress` telemetry propagate end-to-end through
+  `run_agent` → `MlxLocal`/`OpenAICompat` → JSON-RPC → SwiftUI; `chat.send` persists and forwards
+  conversation `sessionID`s; subagent tokens (`depth > 0`) stay isolated in `subagent.progress`;
+  inference and model lifecycle share a worker lock; remote API keys persist via macOS Keychain
+  (`KeychainCredentialStore`); and `ChatView` renders Markdown, copyable fenced code blocks,
+  collapsible `<think>` reasoning blocks, and unified diff previews on `Ask` permission cards.

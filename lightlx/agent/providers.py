@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import re
@@ -7,10 +8,24 @@ import uuid
 import urllib.error
 import urllib.request
 
+from .._version import USER_AGENT
 from .parse import collapse_repeats, is_repeating
 from .types import Completion, ToolCall
 
-UA = "lightlx/0.2.1"
+UA = USER_AGENT
+
+
+def _check_cancel(cancel):
+    if cancel is None:
+        return
+    check = getattr(cancel, "raise_if_cancelled", None) or getattr(cancel, "check", None)
+    if callable(check):
+        check()
+        return
+    if callable(getattr(cancel, "is_set", None)) and cancel.is_set():
+        from ..inference.cancel import GenerationCancelled
+
+        raise GenerationCancelled()
 DEFAULT_OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 if DEFAULT_OLLAMA and "://" not in DEFAULT_OLLAMA:
     DEFAULT_OLLAMA = "http://" + DEFAULT_OLLAMA
@@ -468,16 +483,20 @@ class OpenAICompat:
         self.frequency_penalty = 0.4
         self._slot_until = 0.0
 
-    def _wait_slot(self):
-        gap = self._slot_until - time.time()
-        if gap > 0:
-            time.sleep(gap)
+    def _wait_slot(self, cancel=None):
+        while True:
+            _check_cancel(cancel)
+            gap = self._slot_until - time.time()
+            if gap <= 0:
+                return
+            time.sleep(min(gap, 0.05))
 
     def _cooldown(self, seconds):
         self._slot_until = max(self._slot_until, time.time() + seconds)
 
-    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None):
+    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None, *, cancel=None):
         from .context import normalize_messages, sanitize_messages
+        _check_cancel(cancel)
         messages = sanitize_messages(normalize_messages(messages))
         body = {
             "model": self.model,
@@ -495,10 +514,11 @@ class OpenAICompat:
 
         def send(payload):
             try:
-                return self._stream(url, payload, on_text)
+                return self._stream(url, payload, on_text, cancel=cancel)
             except RuntimeError as e:
                 if "404" not in str(e) and "stream" not in str(e).lower():
                     raise
+                _check_cancel(cancel)
                 payload = dict(payload)
                 payload["stream"] = False
                 data, _ = http_json("POST", url, payload, _headers(self.api_key), timeout=self.timeout or 600)
@@ -516,9 +536,10 @@ class OpenAICompat:
         serial = not getattr(self, "parallel_safe", True)
         attempts = 5 if serial else 1
         backoff = (3.0, 6.0, 10.0, 15.0) if serial else (1.0, 2.0)
-        self._wait_slot()
+        self._wait_slot(cancel=cancel)
         try:
             for i in range(attempts):
+                _check_cancel(cancel)
                 try:
                     out = send(body)
                     if serial and getattr(out, "finish", "") == "disconnected":
@@ -535,7 +556,7 @@ class OpenAICompat:
                     if code in _TRANSIENT_HTTP and i + 1 < attempts:
                         wait = backoff[min(i, len(backoff) - 1)]
                         self._cooldown(wait)
-                        self._wait_slot()
+                        self._wait_slot(cancel=cancel)
                         continue
                     if serial and code in _TRANSIENT_HTTP:
                         self._cooldown(10.0)
@@ -544,7 +565,7 @@ class OpenAICompat:
             if serial:
                 self._cooldown(self._SLOT_COOLDOWN or 1.0)
 
-    def _stream(self, url, body, on_text):
+    def _stream(self, url, body, on_text, cancel=None):
         req = urllib.request.Request(
             url, data=json.dumps(body).encode(), method="POST",
             headers={**_headers(self.api_key), "Accept": "text/event-stream"},
@@ -557,11 +578,14 @@ class OpenAICompat:
             with urllib.request.urlopen(req, timeout=self.timeout or 600) as resp:
                 buf = b""
                 while True:
+                    _check_cancel(cancel)
                     chunk = resp.read(4096)
                     if not chunk:
                         break
+                    _check_cancel(cancel)
                     buf += chunk
                     while b"\n" in buf:
+                        _check_cancel(cancel)
                         line, buf = buf.split(b"\n", 1)
                         s = line.decode("utf-8", "replace").strip()
                         if not s.startswith("data:"):
@@ -587,7 +611,7 @@ class OpenAICompat:
                         # Drain the socket so LM Studio can finish cleanly
                         # before LightLX opens the next request.
                         while resp.read(4096):
-                            pass
+                            _check_cancel(cancel)
                         break
         except urllib.error.HTTPError as e:
             err = _clean_http_error(e.read().decode(errors="replace"))
@@ -633,15 +657,15 @@ class Ollama(OpenAICompat):
         super().__init__(base_url or DEFAULT_OLLAMA, model, api_key=api_key or "ollama", timeout=timeout)
         self.label = f"ollama/{model}"
 
-    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None):
+    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None, *, cancel=None):
         try:
-            return super().complete(messages, tools, max_tokens, temperature, on_text)
+            return super().complete(messages, tools, max_tokens, temperature, on_text, cancel=cancel)
         except RuntimeError as e:
             if "cannot reach" in str(e) or not (tools or True):
                 raise
-            return self._native(messages, tools, max_tokens, temperature, on_text)
+            return self._native(messages, tools, max_tokens, temperature, on_text, cancel=cancel)
 
-    def _native(self, messages, tools, max_tokens, temperature, on_text):
+    def _native(self, messages, tools, max_tokens, temperature, on_text, cancel=None):
         body = {
             "model": self.model,
             "messages": _to_ollama_messages(messages),
@@ -659,6 +683,7 @@ class Ollama(OpenAICompat):
         try:
             with urllib.request.urlopen(req, timeout=self.timeout or 600) as resp:
                 for raw in resp:
+                    _check_cancel(cancel)
                     try:
                         data = json.loads(raw.decode())
                     except json.JSONDecodeError:
@@ -706,9 +731,9 @@ class LMStudio(OpenAICompat):
         self.label = f"lmstudio/{model}"
         self.frequency_penalty = None
 
-    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None):
+    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None, *, cancel=None):
         with self._SLOT:
-            return super().complete(messages, tools, max_tokens, temperature, on_text)
+            return super().complete(messages, tools, max_tokens, temperature, on_text, cancel=cancel)
 
 
 class CustomOpenAI(OpenAICompat):
@@ -774,6 +799,20 @@ class MlxLocal:
         self.verbose = True
         self.context_length = ctx_limit
         self._template_tools = None
+        self._kv_state = {"cache": None, "tokens": []}
+
+    def reset_cache(self):
+        self._kv_state = {"cache": None, "tokens": []}
+
+    def close(self):
+        self.reset_cache()
+        w = getattr(self.model, "w", None)
+        close_w = getattr(w, "close", None)
+        if callable(close_w):
+            try:
+                close_w()
+            except Exception:
+                pass
 
     def _chat_template_accepts_tools(self):
         if self._template_tools is not None:
@@ -793,7 +832,7 @@ class MlxLocal:
             self._template_tools = False
         return self._template_tools
 
-    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None):
+    def complete(self, messages, tools=None, max_tokens=4096, temperature=0.2, on_text=None, *, cancel=None, on_layer=None):
         from .parse import parse_text_tool_calls
         from .prompts import TEXT_TOOLS
 
@@ -812,10 +851,29 @@ class MlxLocal:
             if on_text:
                 on_text(t)
 
+        gen_kw = {
+            "think": self.think,
+            "ctx_limit": self.ctx_limit,
+            "on_token": emit,
+            "tools": template_tools,
+        }
+        try:
+            sig = inspect.signature(self._generate)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            has_var_kw = True
+        if has_var_kw or "cancel" in params:
+            gen_kw["cancel"] = cancel
+        if has_var_kw or "on_layer" in params:
+            gen_kw["on_layer"] = on_layer
+        if has_var_kw or "kv_state" in params:
+            gen_kw["kv_state"] = self._kv_state
+
         text = self._generate(
             self.model, self.tok, self.eos, payload, max_tokens,
-            think=self.think, ctx_limit=self.ctx_limit, on_token=emit,
-            tools=template_tools,
+            **gen_kw,
         )
         if not buf and text and on_text:
             on_text(text)

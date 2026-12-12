@@ -52,6 +52,9 @@ if [[ -n "$FRAMEWORK" ]]; then
   install_name_tool -id '@rpath/libLightLXWorkbenchCore.dylib' "$APP/Contents/Frameworks/libLightLXWorkbenchCore.dylib"
   install_name_tool -change "$FRAMEWORK" '@rpath/libLightLXWorkbenchCore.dylib' "$APP/Contents/MacOS/LightLXWorkbenchApp"
 fi
+if [[ -f "$ROOT/lightlx/csrc/fastio.c" ]] && command -v clang >/dev/null 2>&1; then
+  clang -O3 -shared -fPIC -arch arm64 "$ROOT/lightlx/csrc/fastio.c" -o "$APP/Contents/Frameworks/liblightlx_fastio.dylib"
+fi
 cp -R "$RUNTIME"/* "$APP/Contents/Resources/python/"
 cp -R "$WHEELHOUSE"/* "$APP/Contents/Resources/wheels/"
 mkdir -p "$APP/Contents/Resources/python/site-packages"
@@ -94,6 +97,9 @@ xattr -cr "$APP"
 xattr -d com.apple.FinderInfo "$APP" 2>/dev/null || true
 
 if [[ -n "$IDENTITY" ]]; then
+  if [[ -f "$APP/Contents/Frameworks/liblightlx_fastio.dylib" ]]; then
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/Frameworks/liblightlx_fastio.dylib"
+  fi
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/Resources/python/bin/python3" 2>/dev/null || true
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/LightLXWorkbenchApp"
   codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"

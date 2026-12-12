@@ -8,6 +8,7 @@ trap 'rm -rf "$SCRATCH" "$CACHE"' EXIT
 
 CLANG_MODULE_CACHE_PATH="$CACHE" swift test \
   --disable-sandbox \
+  -Xswiftc -disable-sandbox \
   --scratch-path "$SCRATCH" \
   --package-path "$ROOT/macos/LightLXWorkbench"
 

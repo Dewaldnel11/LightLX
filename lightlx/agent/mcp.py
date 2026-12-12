@@ -5,6 +5,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from .._version import VERSION
 from .types import ToolSpec
 
 PROTOCOL = "2024-11-05"
@@ -79,7 +80,7 @@ class MCPServer:
         result = self.request("initialize", {
             "protocolVersion": PROTOCOL,
             "capabilities": {},
-            "clientInfo": {"name": "lightlx", "version": "0.2.1"},
+            "clientInfo": {"name": "lightlx", "version": VERSION},
         }, timeout=timeout)
         self.info = result or {}
         self.notify("notifications/initialized", {})

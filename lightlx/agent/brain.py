@@ -94,9 +94,12 @@ def _clip_digest(text) -> str:
 def digest_for_prompt(root=None) -> str:
     root = Path(root or BRAIN_ROOT)
     p = root / "DIGEST.md"
-    if not p.is_file():
+    try:
+        if not p.is_file():
+            return ""
+        body = _clip_digest(p.read_text(errors="replace"))
+    except OSError:
         return ""
-    body = _clip_digest(p.read_text(errors="replace"))
     if not body:
         return ""
     return "# Cross-project brain\n" + body

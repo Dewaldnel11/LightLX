@@ -20,7 +20,7 @@ public enum WorkerClientError: Error, Equatable { case notRunning, startupTimeou
 public final class ProcessWorker: WorkerProcess, @unchecked Sendable {
     private let process: Process
     public let stdin: FileHandle; public let stdout: FileHandle; public let stderr: FileHandle
-    public var terminationStatus: Int32 { process.terminationStatus }; public var isRunning: Bool { process.isRunning }
+    public var terminationStatus: Int32 { process.isRunning ? 0 : process.terminationStatus }; public var isRunning: Bool { process.isRunning }
     init(process: Process, stdin: FileHandle, stdout: FileHandle, stderr: FileHandle) { self.process = process; self.stdin = stdin; self.stdout = stdout; self.stderr = stderr }
     public func run() throws { try process.run() }
     public func interrupt() { Darwin.kill(process.processIdentifier, SIGINT) }
@@ -88,7 +88,9 @@ public actor WorkerClient {
                     if data.isEmpty { break }
                     await self?.consume(data)
                 }
-                await self?.processExited(p.terminationStatus, generation: generation)
+                if !Task.isCancelled {
+                    await self?.processExited(p.terminationStatus, generation: generation)
+                }
             }
             try await waitForReady()
         }
